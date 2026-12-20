@@ -198,6 +198,9 @@ if(CMW_BUILD_BENCHMARKS)
     add_executable(cmw_benchmark_shm_mixed benchmark/shm_mixed_benchmark.cpp)
     target_link_libraries(cmw_benchmark_shm_mixed PRIVATE cmw)
 
+    add_executable(cmw_benchmark_node benchmark/node_benchmark.cpp)
+    target_link_libraries(cmw_benchmark_node PRIVATE cmw)
+
     add_executable(cmw_benchmark_transport benchmark/transport_benchmark.cpp)
     target_link_libraries(cmw_benchmark_transport PRIVATE cmw)
     if(CMW_BUILD_ROS2_BENCHMARK)
@@ -224,6 +227,12 @@ if(CMW_BUILD_BENCHMARKS)
             ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
             TIMEOUT 15 RUN_SERIAL TRUE LABELS "benchmark")
         foreach(mode IN ITEMS shm shm_zero_copy rtps)
+            add_test(NAME benchmark_node_${mode}
+                COMMAND cmw_benchmark_node ${mode} --size 65536 --count 20
+                    --warmup 4 --rate 100 --pending 8 --strict)
+            set_tests_properties(benchmark_node_${mode} PROPERTIES
+                ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR};CMW_IP=127.0.0.1"
+                TIMEOUT 35 RUN_SERIAL TRUE LABELS "benchmark")
             add_test(NAME benchmark_${mode}_process
                 COMMAND cmw_benchmark_transport ${mode} --mode process
                     --size 64 --count 10 --consumers 2 --rate 100 --strict)

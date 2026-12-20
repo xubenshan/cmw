@@ -97,7 +97,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 42 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 45 项 CTest 用例。
 
 ## 避障仿真
 
@@ -367,9 +367,21 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | Node 通信 | [配置解析与异常输入](tests/node_config_test.cpp)、[三种模式共存及订阅生命周期](tests/node_transport_test.cpp)、[跨进程双向发现与零拷贝槽位校验](tests/node_transport_process_test.cpp) |
 | 节点与仿真 | RTPS 和普通 SHM 的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
-| 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
+| 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端、三种传输模式的 Node 端到端交付 |
 
 `BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 33 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+
+### 测量 Node 端到端性能
+
+[Node 基准及实测结果](doc/node_benchmark.md)覆盖两进程之间的发布、传输、订阅排队、协程调度和用户回调。三种模式都逐帧生成并校验全部业务字节。比较定频延迟时同时查看按时交付率，比较不限速吞吐时同时查看接收数。
+
+```bash
+export CMW_PATH="$PWD" CMW_IP=127.0.0.1
+./build/cmw_benchmark_node shm_zero_copy --size 4194304 --rate 30 --count 120 --pending 32 --strict
+python3 benchmark/compare_node.py --repeat 5 -o build/node.csv
+```
+
+批量脚本保存逐轮数据和 `build/node-summary.csv`。可用 `--suite paced`、`--suite burst` 或 `--suite default` 分别测定频、连续发送或默认队列深度。默认使用独立进程，三种模式逐组轮换运行。请使用新的输出文件名。
 
 ### 测量传输性能
 

@@ -9,6 +9,8 @@ ctest --test-dir build --output-on-failure
 export CMW_PATH=$PWD
 ```
 
+下文的 `cmw_benchmark_transport` 直接调用 Transport。要把 Node 订阅队列、协程唤醒和业务回调计入耗时，请使用 [Node 端到端基准](node_benchmark.md)。两套程序共用载荷生成与校验逻辑，Node 基准为三种模式都启用全量校验。
+
 ## 先检查消息交付
 
 ```bash
