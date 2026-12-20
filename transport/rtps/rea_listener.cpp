@@ -1,58 +1,47 @@
 #include <cmw/transport/rtps/rea_listener.h>
+
 #include <fastrtps/rtps/reader/RTPSReader.h>
 #include <fastrtps/rtps/history/ReaderHistory.h>
-#include <fastrtps/rtps/rtps_fwd.h>
-#include <fastrtps/rtps/common/SequenceNumber.h>
-#include <memory.h>
-#include <cmw/common/util.h>
-using GUID_t = eprosima::fastrtps::rtps::GUID_t;
 
-namespace hnu    {
-namespace cmw   {
+#include <cmw/common/global_data.h>
+
+namespace hnu {
+namespace cmw {
 namespace transport {
 
-ReaListener::ReaListener( const NewMsgCallback& callback , const std::string& channel_name)
-         : callback_(callback) , channel_name_(channel_name){}
- 
-ReaListener::~ReaListener() {}
+ReaListener::ReaListener(const NewMsgCallback& callback, uint64_t channel_id)
+    : channel_id_(channel_id), callback_(callback) {}
 
+ReaListener::ReaListener(const NewMsgCallback& callback, const std::string& channel_name)
+    : ReaListener(callback, common::GlobalData::RegisterChannel(channel_name)) {}
+
+ReaListener::~ReaListener() = default;
 
 void ReaListener::onNewCacheChangeAdded(
-                eprosima::fastrtps::rtps::RTPSReader* reader,
-                const eprosima::fastrtps::rtps::CacheChange_t* const change) 
-{
-
+        eprosima::fastrtps::rtps::RTPSReader* reader,
+        const eprosima::fastrtps::rtps::CacheChange_t* const change) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    //由于rtps的writer/reader层拿不到 topic_name，因此需要在构造Listener时传入topic_name
-    auto channel_id = common::Hash(channel_name_);
 
-    //GUID_t是rtps中实体的标识符,每个实体都是唯一的
-    char* ptr = reinterpret_cast<char*>(const_cast<GUID_t*>
-                            (&change->write_params.sample_identity().writer_guid()));
+    // Fast DDS exposes the writer's related_sample_identity as the received
+    // sample identity. The RTPS history sequence is a different counter.
+    const auto& identity = change->write_params.sample_identity();
+    const auto* guid = reinterpret_cast<const char*>(&identity.writer_guid());
+    static_assert(2 * ID_SIZE <= sizeof(identity.writer_guid()), "RTPS GUID too small");
+    Identity sender(false), spare(false);
+    sender.set_data(guid);
+    spare.set_data(guid + ID_SIZE);
+    MessageInfo info(sender, identity.sequence_number().to64long());
+    info.set_spare_id(spare);
+    info.set_channel_id(channel_id_);
 
-    Identity sender_id(false);
-    sender_id.set_data(ptr);
-    msg_info_.set_sender_id(sender_id);
-
-    Identity spare_id(false);
-    spare_id.set_data(ptr + ID_SIZE);
-    msg_info_.set_spare_id(spare_id);
-
-    uint64_t seq_num = ((int64_t)change->sequenceNumber.high << 32) | change->sequenceNumber.low;
-
-    msg_info_.set_seq_num(seq_num);
-
-    // 这里可以修改callback 直接传递二进制数据流的数据和长度 
-    std::shared_ptr<std::string> msg_str = 
-        std::make_shared<std::string>((char*)change->serializedPayload.data,change->serializedPayload.length);
-
-    // The callback now owns a copy. Release the RTPS history entry exactly once.
+    auto bytes = std::make_shared<std::string>(
+        reinterpret_cast<const char*>(change->serializedPayload.data),
+        change->serializedPayload.length);
+    // Release the RTPS history entry after copying both payload and metadata.
     reader->getHistory()->remove_change(const_cast<eprosima::fastrtps::rtps::CacheChange_t*>(change));
-    callback_(channel_id,msg_str, msg_info_);
+    callback_(channel_id_, bytes, info);
 }
 
-
-}
-}
-}
+}  // namespace transport
+}  // namespace cmw
+}  // namespace hnu

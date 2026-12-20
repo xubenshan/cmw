@@ -24,7 +24,8 @@ public:
             const std::shared_ptr<std::string>& msg_str, 
             const MessageInfo& msg_info)>;
 
-        explicit ReaListener(const NewMsgCallback& callback, const std::string& channel_name);
+        ReaListener(const NewMsgCallback& callback, uint64_t channel_id);
+        ReaListener(const NewMsgCallback& callback, const std::string& channel_name);
         virtual ~ReaListener();
         
         void onNewCacheChangeAdded(
@@ -42,10 +43,9 @@ public:
         }
 private:
     uint32_t n_matched = 0;
-    std::string channel_name_;
+    const uint64_t channel_id_;
     // fast-rtps reader的listener的回调函数，会在onNewCacheChangeAdded 中调用
     NewMsgCallback callback_;
-    MessageInfo msg_info_;
     std::mutex mutex_;
 };
 

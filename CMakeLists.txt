@@ -116,6 +116,12 @@ if(BUILD_TESTING)
     set_tests_properties(data_fusion PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 10 RUN_SERIAL TRUE)
 
+    add_executable(cmw_test_rtps_metadata tests/rtps_metadata_test.cpp)
+    target_link_libraries(cmw_test_rtps_metadata PRIVATE cmw)
+    add_test(NAME rtps_metadata COMMAND cmw_test_rtps_metadata)
+    set_tests_properties(rtps_metadata PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR};CMW_IP=127.0.0.1" TIMEOUT 15 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_serialize tests/data_stream_test.cpp)
     target_link_libraries(cmw_test_serialize PRIVATE cmw)
     add_test(NAME data_stream_regression COMMAND cmw_test_serialize)

@@ -85,7 +85,7 @@ bool RtpsDispatcher::AddReader(const RoleAttributes& self_attr,
             if (is_shutdown_.load()) return;
             CallbackScope scope;
             listeners->Run(bytes, info);
-        }, self_attr.channel_name);
+        }, self_attr.channel_id);
     entry.mp_history = std::make_unique<ReaderHistory>(attr.hatt);
     entry.reader = RTPSDomain::createRTPSReader(
         participant, attr.ratt, entry.mp_history.get(), entry.reader_listener.get());
