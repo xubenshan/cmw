@@ -40,7 +40,7 @@
 
 **直连 Transport 时**，应用自行安排接收回调。在[避障仿真](demo/robot_pipeline.cpp)中，感知、规划和控制各有一个输入话题。接收回调通过 `DataDispatcher` 将消息写入 [ChannelBuffer](data/channel_buffer.h)，[DataNotifier](data/data_notifier.h) 通知调度器唤醒对应协程，协程再通过 [DataVisitor](data/data_visitor.h) 取数。模拟底盘直接在接收回调中执行速度指令。
 
-**多路输入**可使用 [AllLatest](data/all_latest.h) 组合。第一路消息到达时，框架取其余各路的最新值。如果有一路尚未收到数据，本次就不生成组合结果。
+**两到四路输入**可使用 [AllLatest](data/all_latest.h) 组合。第一路消息到达时，框架取其余各路的最新值。如果有一路尚未收到数据，本次就不生成组合结果。
 
 </details>
 
@@ -336,7 +336,7 @@ if (!pub->Publish(std::move(loan))) return false;
 
 **不同 SHM 通道的回调可以并行。** 每个接收进程有一个轮询线程，只检查各通道的发布进度并通知工作线程。每个活跃的「传输模式、通道 ID」组合有一个独立工作线程，负责取帧并调用底层接收回调。普通 SHM 还需要解码，零拷贝 SHM 直接传递只读借用。图像和控制消息使用不同的话题时，耗时的图像回调不会占用控制通道的工作线程。两个回调如果访问同一份业务状态，应用需自行同步。
 
-直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程将消息交给各自的待处理队列，由 Classic 工作线程执行用户回调。同进程同话题存在多个同模式订阅时，默认由各个 `BLOCK` 订阅分别暂存等待入队的消息。调度组有空闲工作线程时，其他订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
+直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程将消息交给各自的待处理队列，由 Classic 工作线程执行用户回调。同进程同话题存在多个同模式订阅时，默认由各个 `BLOCK` 订阅分别暂存等待入队的消息。分配到其他工作线程的订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
 
 队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后普通 SHM 的 `Transmit()` 返回 `false`，零拷贝的 `Loan()` 返回空借用，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
 
@@ -407,7 +407,9 @@ std::cout << "received=" << stats.received << " dequeued=" << stats.dequeued
 
 线程数按组确定。优先使用进程配置中该组的正整数 `processor_num`，未设置或为 0 时读取全局 `default_proc_num`，两者都未设置或为 0 时使用 2。没有配置组时自动创建默认组。多个组的线程数相加才是进程的 Classic 工作线程总数，传输、发现等后台线程另计。
 
-组内维护按优先级排列的就绪队列。同一优先级按进入就绪队列的顺序调度。等待数据或 I/O 的协程收到通知后才重新排队，重复通知可以合并。`SleepFor` 使用单调时钟的到期时间。没有就绪任务和定时器时，线程阻塞等待通知，不再每毫秒扫描协程。
+Classic 在组内轮转分配新协程，优先选择空闲线程。**协程交给 Classic 后，始终在同一工作线程恢复**。每个线程独立维护优先级队列和定时器，同优先级按就绪顺序执行。一个回调长时间阻塞时，同一线程上的其他协程也会等待。延迟敏感的控制任务可单独分组。
+
+订阅回调调用 `Yield()` 后重新排队，无需等下一帧。只有取不到消息时，订阅协程才进入数据等待。重复通知可以合并，`SleepFor` 按单调时钟计时。没有就绪任务和定时器时，线程阻塞等待通知。
 
 Node 的 RTPS 任务名沿用 `节点名_话题名`。普通 SHM 和零拷贝 SHM 在末尾分别追加 `:shm`、`:shm_zero_copy`，以便在同一节点同时调度同名话题。
 
@@ -478,6 +480,7 @@ void RunAsyncExample() {
 
 | 要回答的问题 | 测量范围 | 报告与复测 |
 | --- | --- | --- |
+| v0.1.0 修复了哪些问题，通信延迟有何变化？ | 6 项专项回归、Release 全量测试、1 KiB 和 4 MiB 跨进程对照 | [稳定性回归与性能复测](doc/stability_regression.md) |
 | 三种通信方式经过完整 Node 后，哪种更适合图像或控制消息？ | 跨进程发布、传输、订阅排队、协程调度和回调校验 | [三种模式对照](doc/node_benchmark.md) · [复测命令](#测量-node-端到端性能) |
 | 队列满了会丢哪一帧？ | 四种溢出策略、回调序号与队列计数 | [队列实验](doc/node_queue.md) · [策略配置](#选择队列溢出策略) |
 | 工作线程数量如何影响 CPU 占用和延迟？ | 空闲、定时唤醒与两种消息负载 | [Classic 对照](doc/classic_scheduler.md) · [复测命令](#测量-classic-调度开销) |
@@ -489,6 +492,7 @@ void RunAsyncExample() {
 
 ```bash
 ctest --test-dir build --output-on-failure
+ctest --test-dir build -R 'context_pool_concurrent|classic_resume|subscriber_yield|blocker_reentrant|data_fusion|rtps_metadata' --output-on-failure
 ctest --test-dir build -R '^node_|robot_pipeline' --output-on-failure
 ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-failure
 ```
@@ -498,11 +502,12 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 日志 | [并发写入与轮转](tests/logger_test.cpp)检查多线程写入、级别过滤和同秒多次轮转后的记录完整性 |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
 | 异步任务 | [任务队列回归](tests/async_queue_test.cpp)覆盖容量 1000 和 4、并发提交、超时、关闭取消、首次提交与关闭竞争、用户异常和统计核对 |
+| 协程与订阅回调 | [上下文并发借还](tests/context_pool_test.cpp)、[同线程恢复](tests/classic_resume_test.cpp)、[单帧回调主动让出](tests/subscriber_yield_test.cpp)、[回调内退订](tests/blocker_test.cpp)和[四路数据融合](tests/data_fusion_test.cpp) |
 | Classic 调度 | [调度器回归](tests/classic_scheduler_test.cpp)覆盖通知与挂起交错、并发唤醒、分组隔离、优先级、定时器、同名任务重建和关闭。[线程配置测试](tests/scheduler_affinity_test.cpp)读回实际绑定、调度策略和优先级 |
 | SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
 | SHM 零拷贝 | [借用生命周期](tests/shm_zero_copy_test.cpp)覆盖取消、跨回调持有、乱序归还、扩容和两种模式共存。[跨进程测试](tests/shm_zero_copy_process_test.cpp)逐帧核对共享段 ID、偏移与图像内容，检查异常退出后的恢复 |
 | SHM 回调隔离 | [阻塞与退订测试](tests/shm_dispatch_isolation_test.cpp)检查慢通道满队列时其他通道仍能交付、解除阻塞后按序恢复、退订及关闭 |
-| RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。另测序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
+| RTPS | [业务序号、身份与通道 ID](tests/rtps_metadata_test.cpp)、跨进程传输、包含零字节的载荷、超时和提前退出。另测序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | Node 通信 | [配置解析与异常输入](tests/node_config_test.cpp)、[三种模式共存及订阅生命周期](tests/node_transport_test.cpp)、[跨进程双向发现与零拷贝槽位校验](tests/node_transport_process_test.cpp) |
 | 节点与仿真 | RTPS 和普通 SHM 的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |

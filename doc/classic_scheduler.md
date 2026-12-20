@@ -1,5 +1,7 @@
 # Classic 调度器优化与实测
 
+> 本文记录早期版本从定时扫描改为事件唤醒的实验，组内共享就绪队列和定时器的描述对应当时实现。自 v0.1.0 起，每个工作线程独立维护队列与定时器，协程由固定的工作线程恢复。最新对照见[稳定性回归与性能复测](stability_regression.md)。
+
 [调度器逐轮数据](results/classic/scheduler-raw.csv) · [调度器汇总](results/classic/scheduler-summary.csv) · [Node 逐轮数据](results/classic/node-raw.csv) · [Node 汇总](results/classic/node-summary.csv) · [复测脚本](../benchmark/compare_classic.py)
 
 **现行默认配置使用 2 个 Classic 工作线程，按消息和定时器唤醒。** 在同一台 6 核虚拟机上，独立调度器空闲 CPU 从 50.73% 降到 0.005% 左右。1 KiB、1,000 Hz 的完整 Node 通信中，三种模式的接收 CPU 相对下降 78.7% 到 82.4%，完成延迟 P50 下降 60.0% 到 63.7%，P99 下降 48.7% 到 60.5%。
