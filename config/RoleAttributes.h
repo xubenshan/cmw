@@ -4,6 +4,7 @@
 #include <string>
 
 #include <cmw/config/qos_profile.h>
+#include <cmw/config/transport_config.h>
 #include <cmw/serialize/serializable.h>
 #include <cmw/serialize/data_stream.h>
 namespace hnu    {
@@ -29,9 +30,38 @@ struct RoleAttributes : public Serializable
     
     std::string message_type;    // 消息类型
 
-    // Append the ID so existing discovery readers can still decode the prefix.
-    SERIALIZE(host_name, host_ip, process_id, channel_name, qos_profile, id,
-              node_name, node_id, message_type, channel_id)
+    OptionalMode transport_mode = MODE_DEFAULT;
+
+    OptionalMode DiscoveryMode() const {
+        return transport_mode == MODE_DEFAULT ? RTPS : transport_mode;
+    }
+
+    void serialize(DataStream& stream) const override {
+        const char type = DataStream::CUSTOM;
+        stream.write(&type, 1);
+        // RTPS keeps the original bytes. An integer before host_name marks
+        // SHM, so a truncated SHM packet cannot be mistaken for legacy RTPS.
+        if (DiscoveryMode() != RTPS) {
+            stream.write(transport_mode);
+        }
+        stream.write_args(host_name, host_ip, process_id, channel_name, qos_profile,
+                          id, node_name, node_id, message_type, channel_id);
+    }
+
+    bool unserialize(DataStream& stream) override {
+        char type;
+        if (!stream.read(&type, 1) || type != DataStream::CUSTOM) {
+            return false;
+        }
+        // A failed integer read leaves the legacy STRING tag untouched.
+        transport_mode = RTPS;
+        if (stream.read(transport_mode) &&
+            transport_mode != SHM && transport_mode != SHM_ZERO_COPY) {
+            return false;
+        }
+        return stream.read_args(host_name, host_ip, process_id, channel_name, qos_profile,
+                                id, node_name, node_id, message_type, channel_id);
+    }
 };
 
 

@@ -1,10 +1,15 @@
-#ifndef CMW_NODE_WRITER_H_
-#define CMW_NODE_WRITER_H_
+#ifndef CMW_NODE_SUBSCRIBER_H_
+#define CMW_NODE_SUBSCRIBER_H_
 
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
+#include <cmw/node/shm_visitor.h>
 #include <cmw/node/subscriber_base.h>
 #include <cmw/transport/transport.h>
 #include <cmw/transport/receiver/receiver.h>
@@ -41,6 +46,8 @@ public:
     virtual ~Subscriber();
     bool Init() override;
     void Shutdown() override;
+    bool HasPublisher() override;
+    void GetPublishers(std::vector<RoleAttributes>* publishers) override;
 
     /**
      * @brief Get All data that `Blocker` stores
@@ -138,7 +145,16 @@ protected:
 
 private:
     CallbackFunc<MessageT> subscriber_func_;
-    ReceiverPtr receiver_ = nullptr;
+    static constexpr bool kLoaned =
+        std::is_same<MessageT, const transport::ReadableLoan>::value;
+    bool Start(const CallbackFunc<MessageT>& func);
+    std::shared_ptr<ShmVisitor<MessageT>> StartShmTask(const CallbackFunc<MessageT>& func);
+    void StopTask(std::unique_lock<std::mutex>& lock);
+
+    std::mutex lifecycle_mutex_;
+    bool transitioning_ = false;
+    mutable std::mutex receive_mutex_;
+    transport::EndpointPtr receiver_;
     std::string croutine_name_;
 
     BlockerPtr blocker_ = nullptr;
@@ -154,9 +170,9 @@ Subscriber<MessageT>::Subscriber(const RoleAttributes& role_attr,
                         : SubscriberBase(role_attr) ,
                           pending_queue_size_(pending_queue_size),
                           subscriber_func_(subscriber_func){
-    //新建一个Blocker
+    // A retained loan pins a shared block and can prevent segment growth.
     blocker_.reset(new blocker::Blocker<MessageT>(blocker::BlockerAttr(
-        role_attr.qos_profile.depth, role_attr.channel_name)));
+        kLoaned ? 0 : role_attr.qos_profile.depth, role_attr.channel_name)));
 }
 
 template <typename MessageT>
@@ -166,6 +182,7 @@ Subscriber<MessageT>::~Subscriber(){
 
 template <typename MessageT>
 void Subscriber<MessageT>::Enqueue(const std::shared_ptr<MessageT>& msg){
+    std::lock_guard<std::mutex> lock(receive_mutex_);
     second_to_lastest_recv_time_sec_ = latest_recv_time_sec_;
     latest_recv_time_sec_ = Time::Now().ToSecond();
     blocker_->Publish(msg);
@@ -178,73 +195,130 @@ void Subscriber<MessageT>::Observe(){
 
 
 template <typename MessageT>
-bool Subscriber<MessageT>::Init(){
-    if(init_.exchange(true)){
-        return true;
-    }
-    std::function<void(const std::shared_ptr<MessageT>&)> func;
-    if(subscriber_func_ != nullptr){
-        func =   [this](const std::shared_ptr<MessageT>& msg){
-                        this->Enqueue(msg);
-                        this->subscriber_func_(msg);
-                       };
-
+bool Subscriber<MessageT>::Start(const CallbackFunc<MessageT>& func) {
+    if (role_attr_.transport_mode == RTPS) {
+        auto visitor = std::make_shared<data::DataVisitor<MessageT>>(
+            role_attr_.channel_id, pending_queue_size_);
+        auto factory = croutine::CreateRoutineFactory<MessageT>(func, visitor);
+        if (!scheduler::Instance()->CreateTask(factory, croutine_name_)) return false;
+        receiver_ = ReceiverManager<MessageT>::Instance()->GetReceiver(role_attr_);
     } else {
-        func = [this](const std::shared_ptr<MessageT>& msg) { this->Enqueue(msg);};
+        auto visitor = StartShmTask(func);
+        if (!visitor) return false;
+        receiver_ = transport::Transport::Instance()->CreateReceiver<MessageT>(
+            role_attr_, [visitor](const std::shared_ptr<MessageT>& msg,
+                                 const transport::MessageInfo&, const RoleAttributes&) {
+                visitor->Push(msg);
+            }, SHM);
     }
+    return true;
+}
 
-    auto sched = scheduler::Instance();
-    croutine_name_ = role_attr_.node_name + "_" + role_attr_.channel_name;
-
-    //创建一个DataVisitor
-    auto dv = std::make_shared<data::DataVisitor<MessageT>>(
-        role_attr_.channel_id, pending_queue_size_);
-
-    // Using factory to wrap templates.
-    croutine::RoutineFactory factory =
-      croutine::CreateRoutineFactory<MessageT>(std::move(func), dv);
-    
-    if(!sched->CreateTask(factory, croutine_name_)){
-        AERROR << "Create Task Failed!";
-        init_.store(false);
-        return false;
-    }
-
-    receiver_ = ReceiverManager<MessageT>::Instance()->GetReceiver(role_attr_);
-    if (receiver_ == nullptr) {
-        AERROR << "Create receiver failed!";
-        scheduler::Instance()->RemoveTask(croutine_name_);
-        init_.store(false);
-        return false;
-    }
-    role_attr_.id = receiver_->id().HashValue();
-
-    channel_manager_ = discovery::TopologyManager::Instance()->channel_manager();
-
-    // The shared receiver already listens to every writer on this channel.
-    // Adding a second, writer-specific listener would dispatch messages twice.
-    channel_manager_->Join(role_attr_, RoleType::ROLE_READER);
-
+// Keep the loan path entirely outside the serialization templates.
+template <>
+inline bool Subscriber<const transport::ReadableLoan>::Start(
+        const CallbackFunc<const transport::ReadableLoan>& func) {
+    auto visitor = StartShmTask(func);
+    if (!visitor) return false;
+    receiver_ = transport::Transport::Instance()->CreateZeroCopyReceiver(
+        role_attr_, [visitor](const std::shared_ptr<const transport::ReadableLoan>& msg,
+                             const transport::MessageInfo&, const RoleAttributes&) {
+            visitor->Push(msg);
+        });
     return true;
 }
 
 template <typename MessageT>
-void Subscriber<MessageT>::Shutdown(){
-    if(!init_.exchange(false)){
-        return;
-    }
-    channel_manager_->Leave(role_attr_, RoleType::ROLE_READER);
-    receiver_ = nullptr;
-    channel_manager_ = nullptr;
+auto Subscriber<MessageT>::StartShmTask(const CallbackFunc<MessageT>& func)
+        -> std::shared_ptr<ShmVisitor<MessageT>> {
+    auto visitor = std::make_shared<ShmVisitor<MessageT>>(pending_queue_size_);
+    auto factory = croutine::CreateSingleRoutineFactory<MessageT>(func, visitor);
+    return scheduler::Instance()->CreateTask(factory, croutine_name_) ? visitor : nullptr;
+}
 
-    if(!croutine_name_.empty()){
-        scheduler::Instance()->RemoveTask(croutine_name_);
+template <typename MessageT>
+bool Subscriber<MessageT>::Init() {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    if (init_) return true;
+    if (transitioning_ || !pending_queue_size_ || (kLoaned && !subscriber_func_) ||
+        !SupportsTransportMode(role_attr_.transport_mode, kLoaned)) {
+        AERROR << "Invalid subscriber mode, callback or queue size on " << GetChannelName();
+        return false;
     }
+    croutine_name_ = role_attr_.node_name + "_" + role_attr_.channel_name;
+    if (role_attr_.transport_mode == SHM) croutine_name_ += ":shm";
+    if (kLoaned) croutine_name_ += ":shm_zero_copy";
+
+    // A callback can close its subscription. Keep the callable in the task,
+    // and do not dereference the subscriber after returning from user code.
+    CallbackFunc<MessageT> func = [this, cb = subscriber_func_](
+            const std::shared_ptr<MessageT>& msg) {
+        Enqueue(msg);
+        if (!cb) return;
+        try {
+            cb(msg);
+        } catch (const std::exception& ex) {
+            AERROR << "Subscriber callback threw: " << ex.what();
+        } catch (...) {
+            AERROR << "Subscriber callback threw an unknown exception";
+        }
+    };
+    if (!Start(func)) return false;
+    if (receiver_) {
+        role_attr_.id = receiver_->id().HashValue();
+        channel_manager_ = discovery::TopologyManager::Instance()->channel_manager();
+        // Change listeners can re-enter GetPublishers during Join/Leave.
+        transitioning_ = true;
+        lock.unlock();
+        const bool joined = channel_manager_->Join(role_attr_, RoleType::ROLE_READER);
+        lock.lock();
+        transitioning_ = false;
+        if (joined) {
+            init_ = true;
+            return true;
+        }
+    }
+    // Only a successfully created task belongs to this subscriber.
+    StopTask(lock);
+    return false;
+}
+
+template <typename MessageT>
+void Subscriber<MessageT>::StopTask(std::unique_lock<std::mutex>& lock) {
+    transitioning_ = true;
+    lock.unlock();
+    if (receiver_) channel_manager_->Leave(role_attr_, RoleType::ROLE_READER);
+    receiver_.reset();
+    scheduler::Instance()->RemoveTask(croutine_name_);
+    if (kLoaned) ClearData();
+    lock.lock();
+    transitioning_ = false;
+}
+
+template <typename MessageT>
+void Subscriber<MessageT>::Shutdown() {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    if (!init_.exchange(false)) return;
+    StopTask(lock);
+}
+
+template <typename MessageT>
+void Subscriber<MessageT>::GetPublishers(std::vector<RoleAttributes>* publishers) {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (init_ && publishers) channel_manager_->GetMatchingWriters(role_attr_, publishers);
+}
+
+template <typename MessageT>
+bool Subscriber<MessageT>::HasPublisher() {
+    std::vector<RoleAttributes> matches;
+    GetPublishers(&matches);
+    return !matches.empty();
 }
 
 template <typename MessageT>
 bool Subscriber<MessageT>::HasReceived() const {
-  return !blocker_->IsPublishedEmpty();
+    std::lock_guard<std::mutex> lock(receive_mutex_);
+    return latest_recv_time_sec_ >= 0;
 }
 
 template <typename MessageT>
@@ -260,6 +334,7 @@ uint32_t Subscriber<MessageT>::PendingQueueSize() const {
 
 template <typename MessageT>
 double Subscriber<MessageT>::GetDelaySec() const {
+    std::lock_guard<std::mutex> lock(receive_mutex_);
     if (latest_recv_time_sec_ < 0) {
         return -1.0;
     }   
@@ -274,6 +349,8 @@ double Subscriber<MessageT>::GetDelaySec() const {
 
 template <typename MessageT>
 void Subscriber<MessageT>::ClearData() {
+    std::lock_guard<std::mutex> lock(receive_mutex_);
+    latest_recv_time_sec_ = second_to_lastest_recv_time_sec_ = -1.0;
     blocker_->ClearPublished();
     blocker_->ClearObserved();
 }
@@ -297,6 +374,9 @@ template <typename MessageT>
 std::shared_ptr<MessageT> Subscriber<MessageT>::GetOldestObserved() const {
   return blocker_->GetOldestObservedPtr();
 }
+
+using ZeroCopySubscriber = Subscriber<const transport::ReadableLoan>;
+using ZeroCopyCallback = CallbackFunc<const transport::ReadableLoan>;
 
 }
 }

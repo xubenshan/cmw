@@ -1,6 +1,7 @@
 #include <iostream>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,17 @@ namespace cmw {
 namespace config {
 
 using json = nlohmann::json;
+
+namespace {
+OptionalMode ParseMode(const json& value, const std::string& field) {
+    if (value == "RTPS") return RTPS;
+    if (value == "SHM") return SHM;
+    if (value == "SHM_ZERO_COPY") return SHM_ZERO_COPY;
+    throw std::invalid_argument("transport_conf." + field +
+                                " must be RTPS, SHM or SHM_ZERO_COPY, got " + value.dump());
+}
+}  // namespace
+
 // from_json 函数定义
 void from_json(const json& j, InnerThread& thread) {
     if (j.contains("name")) j.at("name").get_to(thread.name);
@@ -51,8 +63,33 @@ void from_json(const json& j, SchedulerConf& scheduler_conf) {
     if (j.contains("classic_conf")) scheduler_conf.classic_conf = j.at("classic_conf").get<ClassicConf>();
 }
 
+void from_json(const json& j, TransportConf& transport_conf) {
+    if (!j.is_object()) throw std::invalid_argument("transport_conf must be an object");
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (it.key() == "default_mode") {
+            transport_conf.default_mode = ParseMode(it.value(), it.key());
+        } else if (it.key() == "channel_modes") {
+            const auto& channels = it.value();
+            if (!channels.is_object()) {
+                throw std::invalid_argument("transport_conf.channel_modes must be an object");
+            }
+            for (auto mode = channels.begin(); mode != channels.end(); ++mode) {
+                if (mode.key().empty()) {
+                    throw std::invalid_argument("transport_conf.channel_modes has an empty channel");
+                }
+                transport_conf.channel_modes[mode.key()] =
+                    ParseMode(mode.value(), "channel_modes[" + mode.key() + "]");
+            }
+        } else if (it.key() != "shm_conf" && it.key() != "communication_mode") {
+            throw std::invalid_argument("unknown transport_conf field: " + it.key());
+        }
+    }
+}
+
 void from_json(const json& j, CmwConfig& cmw_config) {
+    if (!j.is_object()) throw std::invalid_argument("CMW configuration must be an object");
     if (j.contains("scheduler_conf")) j.at("scheduler_conf").get_to(cmw_config.scheduler_conf);
+    if (j.contains("transport_conf")) j.at("transport_conf").get_to(cmw_config.transport_conf);
 }
 
 bool GetCmwConfFromFile(const std::string& file_path, CmwConfig* config){
@@ -66,11 +103,13 @@ bool GetCmwConfFromFile(const std::string& file_path, CmwConfig* config){
         return false;
     }
 
-    json j;
-    file >> j;
-    *config = j.get<CmwConfig>();
-
-    return true;
+    try {
+        *config = json::parse(file).get<CmwConfig>();
+        return true;
+    } catch (const std::exception& error) {
+        AERROR << "Invalid CMW configuration " << file_path << ": " << error.what();
+        return false;
+    }
 }
 
 

@@ -131,51 +131,39 @@ void SchedulerClassic::CreateProcessor(){
 }
 
 bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr){
-
-    MutexWrapper* wrapper = nullptr;
-    if(!id_map_mutex_.Get(cr->id(), &wrapper)){
-        {
-            std::lock_guard<std::mutex> wl_lg(cr_wl_mtx_);
-            if(!id_map_mutex_.Get(cr->id(), &wrapper)){
-                wrapper = new MutexWrapper();
-                id_map_mutex_.Set(cr->id(), wrapper);
-            }
-        }
+    if (classic_conf_.groups.empty()) {
+        return false;
+    }
+    const auto task = cr_confs_.find(cr->name());
+    const auto& group = task == cr_confs_.end()
+                            ? classic_conf_.groups.front().name
+                            : task->second.group_name;
+    const auto locks = ClassicContext::rq_locks_.find(group);
+    if (locks == ClassicContext::rq_locks_.end()) {
+        AERROR << "No processor for scheduler group " << group;
+        return false;
+    }
+    auto priority = task == cr_confs_.end() ? cr->priority() : task->second.prio;
+    if (priority >= MAX_PRIO) {
+        AWARN << cr->name() << " priority exceeds " << MAX_PRIO - 1;
+        priority = MAX_PRIO - 1;
     }
 
-    std::lock_guard<std::mutex> lg(wrapper->Mutex());
-
+    // Publish the configured task and its queue entry together. Removal
+    // cannot observe the task before it has been added to the ready queue.
     {
-        WriteLockGuard<AtomicRWLock> lk(id_cr_lock_);
-        if(id_cr_.find(cr->id()) != id_cr_.end()){
+        WriteLockGuard<AtomicRWLock> tasks(id_cr_lock_);
+        if (stop_.load() || id_cr_.find(cr->id()) != id_cr_.end()) {
             return false;
         }
-
-        id_cr_[cr->id()] = cr;
-    }
-    if(cr_confs_.find(cr->name()) != cr_confs_.end()){
-        ClassicTask task = cr_confs_[cr->name()];
-        cr->set_priority(task.prio);
-        cr->set_group_name(task.group_name);
-    } else {
-        cr->set_group_name(classic_conf_.groups[0].name);
-    }
-
-    if(cr->priority() >= MAX_PRIO){
-        AWARN << cr->name() << " prio is greater than MAX_PRIO[ << " << MAX_PRIO
-              << "].";
-        cr->set_priority(MAX_PRIO - 1);
-    }
-
-    // 将协程放入对应的优先级队列
-    {
-        WriteLockGuard<AtomicRWLock> lk(
-            ClassicContext::rq_locks_[cr->group_name()].at(cr->priority()));
-        ClassicContext::cr_group_[cr->group_name()]
-            .at(cr->priority()).emplace_back(cr);
+        cr->set_group_name(group);
+        cr->set_priority(priority);
+        WriteLockGuard<AtomicRWLock> queue(locks->second.at(priority));
+        id_cr_.emplace(cr->id(), cr);
+        ClassicContext::cr_group_.at(group).at(priority).emplace_back(cr);
     }
     // 唤醒协程所属的group内的processor执行任务
-    ClassicContext::Notify(cr->group_name());
+    ClassicContext::Notify(group);
     return true;
 }
 
@@ -201,41 +189,30 @@ bool SchedulerClassic::NotifyProcessor(uint64_t crid) {
 }
 
 bool SchedulerClassic::RemoveTask(const std::string& name) {
-  if (cyber_unlikely(stop_)) {
-    return true;
-  }
-
-  auto crid = GlobalData::GenerateHashId(name);
-  return RemoveCRoutine(crid);
+    return RemoveCRoutine(GlobalData::GenerateHashId(name)) || stop_.load();
 }
 
 bool SchedulerClassic::RemoveCRoutine(uint64_t crid){
-    MutexWrapper* wrapper = nullptr;
-
-    if (!id_map_mutex_.Get(crid, &wrapper)) {
+    std::shared_ptr<CRoutine> cr;
     {
-      std::lock_guard<std::mutex> wl_lg(cr_wl_mtx_);
-      if (!id_map_mutex_.Get(crid, &wrapper)) {
-        wrapper = new MutexWrapper();
-        id_map_mutex_.Set(crid, wrapper);
-      }
+        ReadLockGuard<AtomicRWLock> lk(id_cr_lock_);
+        auto it = id_cr_.find(crid);
+        if (it == id_cr_.end()) {
+            return false;
+        }
+        cr = it->second;
     }
-  }
 
-  std::lock_guard<std::mutex> lg(wrapper->Mutex());
-  std::shared_ptr<CRoutine> cr = nullptr;
-  {
+    // Reserve the name while waiting so concurrent removers can also wait
+    // for the in-flight callback. Only the caller that unlinked it may erase
+    // the entry. Its local shared_ptr keeps destruction outside the lock.
+    if (!ClassicContext::RemoveCRoutine(cr)) {
+        return false;
+    }
+
     WriteLockGuard<AtomicRWLock> lk(id_cr_lock_);
-    if (id_cr_.find(crid) != id_cr_.end()) {
-      cr = id_cr_[crid];
-      id_cr_[crid]->Stop();
-      id_cr_.erase(crid);
-    } else {
-      return false;
-    }    
-  }
-
-  return ClassicContext::RemoveCRoutine(cr);
+    id_cr_.erase(crid);
+    return true;
 }
 
 }

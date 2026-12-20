@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="590" viewBox="0 0 1080 590" role="img" aria-labelledby="title desc">
   <title id="title">机器人通信中间件的发布订阅、底层传输与拓扑发现</title>
-  <desc id="desc">左列展示 Node 默认通过 RTPS 传输，订阅端分发数据并调度协程。中列展示直接使用 Transport 时可选 RTPS 或共享内存，再由接收回调处理。右列展示节点和端点如何通过独立的 RTPS 通道同步拓扑。</desc>
+  <desc id="desc">左列展示 Node 通过 RTPS、普通 SHM 或零拷贝 SHM 传输，订阅端分发数据并调度协程。中列展示直接使用 Transport 时可选 RTPS 或共享内存，再由接收回调处理。右列展示节点和端点如何通过独立的 RTPS 通道同步拓扑。</desc>
   <defs>
     <style>
       text { font-family: "Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif; text-anchor: middle; fill: #162e46 }
@@ -27,7 +27,7 @@
   <g transform="translate(10 10)">
     <rect width="344" height="570" rx="14" fill="#edf4ff"/>
     <text class="heading blue" x="172" y="43">Node 发布订阅</text>
-    <text class="note" x="172" y="73">业务代码只需提供消息和回调</text>
+    <text class="note" x="172" y="73">按端点、话题或进程配置传输方式</text>
     <g class="box" stroke="#adc9ef">
       <rect x="18" y="98" width="308" height="84" rx="10"/>
       <rect x="18" y="219" width="308" height="84" rx="10"/>
@@ -39,9 +39,9 @@
     </g>
     <text class="label" x="172" y="133">Publisher</text>
     <text class="note" x="172" y="161">发布消息，调用发送端</text>
-    <text class="label" x="172" y="254">Transport · RTPS</text>
-    <text class="note" x="172" y="282">从写端传到读端，按话题分发</text>
-    <text class="label" x="172" y="375">DataDispatcher</text>
+    <text class="label" x="172" y="254">RTPS · SHM · 零拷贝 SHM</text>
+    <text class="note" x="172" y="282">按话题和传输方式隔离</text>
+    <text class="label" x="172" y="375">订阅队列</text>
     <text class="note" x="172" y="403">写入各订阅者的队列并通知调度器</text>
     <text class="label blue" x="172" y="496">Subscriber 回调</text>
     <text class="note" x="172" y="524">协程取出消息，执行用户回调</text>
@@ -65,11 +65,11 @@
       </g>
     </g>
     <text class="label" x="172" y="133">Transmitter</text>
-    <text class="note" x="172" y="161">用 DataStream 序列化消息</text>
+    <text class="note" x="172" y="161">序列化消息或直接填充共享块</text>
     <text class="label green" x="91" y="254">RTPS</text>
     <text class="note" x="91" y="282">Fast DDS</text>
     <text class="label green" x="253" y="254">SHM</text>
-    <text class="note" x="253" y="282">共享内存</text>
+    <text class="note" x="253" y="282">普通或零拷贝</text>
     <text class="label" x="172" y="375">Dispatcher</text>
     <text class="note" x="172" y="403">按通道找到接收端</text>
     <text class="label green" x="172" y="496">Receiver 回调</text>

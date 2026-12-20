@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include <cmw/config/RoleAttributes.h>
+#include <cmw/node/transport_mode.h>
 namespace hnu    {
 namespace cmw   {
 
@@ -15,7 +15,12 @@ class PublisherBase
 {
 public:
     explicit PublisherBase(const RoleAttributes& role_attr)
-                : role_attr_(role_attr) , init_(false) {}
+                : role_attr_(role_attr), init_(false) {
+        role_attr_.transport_mode = ResolveTransportMode(role_attr.channel_name,
+                                                          role_attr.transport_mode);
+    }
+
+    OptionalMode GetTransportMode() const { return role_attr_.transport_mode; }
     virtual ~PublisherBase() {}
 
     //初始化Publisher
@@ -25,7 +30,7 @@ public:
     //判断是否有Subscriber订阅了此Publisher
     virtual bool HasSubscriber() { return false; }
     //拿到所有订阅了此Publisher的Subscriber
-    virtual void GetSubscribers(std::vector<RoleAttributes>* subscribers) {}
+    virtual void GetSubscribers(std::vector<RoleAttributes>*) {}
     //拿到此Publisher的Channel name
     const std::string& GetChannelName() const {
         return role_attr_.channel_name;

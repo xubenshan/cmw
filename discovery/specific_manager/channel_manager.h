@@ -34,6 +34,8 @@ public:
                              RoleAttrVec* writers);
     void GetReadersOfChannel(const std::string& channel_name,
                              RoleAttrVec* readers);
+    void GetMatchingReaders(const RoleAttributes& writer, RoleAttrVec* readers);
+    void GetMatchingWriters(const RoleAttributes& reader, RoleAttrVec* writers);
     void GetWritersOfNode(const std::string& node_name, RoleAttrVec* writers);      
     void GetReadersOfNode(const std::string& node_name, RoleAttrVec* readers);
 

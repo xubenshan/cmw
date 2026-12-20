@@ -75,7 +75,9 @@ auto Transport::CreateTransmitter(const RoleAttributes& attr,
         return nullptr;
     }
     std::shared_ptr<Transmitter<M>> transmitter = nullptr;
-    RoleAttributes modified_attr = attr ;
+    if (mode == SHM_ZERO_COPY || mode == MODE_DEFAULT) return nullptr;
+    RoleAttributes modified_attr = attr;
+    modified_attr.transport_mode = mode == SHM ? SHM : RTPS;
 
 
     //默认走fast-rtps
@@ -116,7 +118,9 @@ auto Transport::CreateReceiver(const RoleAttributes& attr,
     //新建一个Receiver<M>类型的共享指针
     std::shared_ptr<Receiver<M>> receiver = nullptr;
 
+    if (mode == SHM_ZERO_COPY || mode == MODE_DEFAULT) return nullptr;
     RoleAttributes modified_attr = attr;
+    modified_attr.transport_mode = mode == SHM ? SHM : RTPS;
     ADEBUG << "Receiver Mode: " << mode;
     switch (mode)
     {

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <cmw/common/global_data.h>
@@ -20,7 +21,7 @@ class DataVisitorBase {
         DataVisitorBase() : notifier_(new Notifier()) {}
 
     void RegisterNotifyCallback(std::function<void()>&& callback) {
-        notifier_->callback = callback;
+        notifier_->callback = std::move(callback);
     }
     
     protected:

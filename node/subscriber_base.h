@@ -11,7 +11,7 @@
 #include <vector>
 
 
-#include <cmw/config/RoleAttributes.h>
+#include <cmw/node/transport_mode.h>
 #include <cmw/common/macros.h>
 #include <cmw/event/perf_event_cache.h>
 #include <cmw/transport/transport.h>
@@ -26,7 +26,12 @@ class SubscriberBase
 {
 public:
     explicit SubscriberBase(const RoleAttributes& role_attr )
-                : role_attr_(role_attr) , init_(false) {}
+                : role_attr_(role_attr), init_(false) {
+        role_attr_.transport_mode = ResolveTransportMode(role_attr.channel_name,
+                                                          role_attr.transport_mode);
+    }
+
+    OptionalMode GetTransportMode() const { return role_attr_.transport_mode; }
     virtual ~SubscriberBase() {}
 
     virtual bool Init() = 0;
@@ -76,7 +81,7 @@ public:
 
     virtual bool HasPublisher() { return false; }
 
-    virtual void GetPublishers(std::vector<RoleAttributes>* publishers) {}
+    virtual void GetPublishers(std::vector<RoleAttributes>*) {}
 
     const std::string& GetChannelName() const {
         return role_attr_.channel_name;
@@ -118,6 +123,7 @@ template <typename MessageT>
 auto ReceiverManager<MessageT>::GetReceiver(const RoleAttributes& role_attr) ->
                 typename std::shared_ptr<transport::Receiver<MessageT>>{
     
+    if (role_attr.transport_mode != RTPS) return nullptr;
     std::lock_guard<std::mutex> lg(receiver_map_mutex_);
     const std::string& channel_name = role_attr.channel_name;
     //确保一个channel只有一个receiver
@@ -140,8 +146,7 @@ auto ReceiverManager<MessageT>::GetReceiver(const RoleAttributes& role_attr) ->
                                   const RoleAttributes& subscriber_attr){
                             data::DataDispatcher<MessageT>::Instance()->Dispatch(
                                 subscriber_attr.channel_id, msg);
-                            }
-                );
+                            }, RTPS);
     if (receiver) {
         receiver_map_.emplace(channel_name, receiver);
     }

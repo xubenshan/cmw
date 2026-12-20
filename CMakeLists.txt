@@ -122,6 +122,27 @@ if(BUILD_TESTING)
     add_executable(cmw_test_node tests/node_test.cpp)
     target_link_libraries(cmw_test_node PRIVATE cmw)
     add_test(NAME node_delivery COMMAND cmw_test_node)
+    add_test(NAME node_shm_delivery COMMAND cmw_test_node shm)
+
+    add_executable(cmw_test_node_config tests/node_config_test.cpp)
+    target_link_libraries(cmw_test_node_config PRIVATE cmw)
+    add_test(NAME node_config COMMAND cmw_test_node_config)
+
+    add_executable(cmw_test_node_transport tests/node_transport_test.cpp)
+    target_link_libraries(cmw_test_node_transport PRIVATE cmw)
+    add_test(NAME node_transport_modes COMMAND cmw_test_node_transport)
+    set_tests_properties(node_transport_modes PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/node_modes"
+        TIMEOUT 20 RUN_SERIAL TRUE)
+
+    add_executable(cmw_test_node_transport_process tests/node_transport_process_test.cpp)
+    target_link_libraries(cmw_test_node_transport_process PRIVATE cmw)
+    foreach(mode IN ITEMS rtps shm shm_zero_copy)
+        add_test(NAME node_${mode}_process COMMAND cmw_test_node_transport_process ${mode})
+    endforeach()
+    set_tests_properties(node_config node_shm_delivery node_rtps_process node_shm_process
+        node_shm_zero_copy_process PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30 RUN_SERIAL TRUE)
 
     add_executable(cmw_test_transport_stats tests/transport_stats_test.cpp)
     target_link_libraries(cmw_test_transport_stats PRIVATE cmw)

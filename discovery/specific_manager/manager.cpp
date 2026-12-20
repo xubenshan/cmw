@@ -170,7 +170,8 @@ void Manager::OnRemoteChange(const std::string& str_msg) {
         // Only a full, top-level old-format packet can omit the final ID.
         serialize::DataStream prefix(str_msg.data(), str_msg.size() - padding);
         prefix.write(uint64_t{0});
-        if (!prefix.read(msg) || prefix.remaining() != 0) {
+        if (!prefix.read(msg) || prefix.remaining() != 0 ||
+            msg.role_attr.transport_mode != RTPS) {
             return;
         }
     }
@@ -206,6 +207,7 @@ void Manager::Convert(const RoleAttributes& attr, RoleType role, OperateType opt
     msg->role_type = role;
 
     msg->role_attr = attr;
+    msg->role_attr.transport_mode = attr.DiscoveryMode();
 
     if(msg->role_attr.host_name.empty()){
         msg->role_attr.host_name = host_name_;

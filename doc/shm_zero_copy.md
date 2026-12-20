@@ -1,6 +1,6 @@
 # SHM 端到端零拷贝通信
 
-CMW 提供两条同机共享内存路径。已有的 `OptionalMode::SHM` 支持序列化对象。新增的 [ZeroCopyTransmitter 和 ZeroCopyReceiver](../transport/shm/zero_copy.h) 让发布者在共享内存中生成业务载荷，订阅者直接读取同一个物理块。用户选择专用工厂函数即可启用，`Node` 的默认 RTPS 路径不变。
+CMW 提供两条同机共享内存路径。已有的 `OptionalMode::SHM` 支持序列化对象。新增的 [ZeroCopyTransmitter 和 ZeroCopyReceiver](../transport/shm/zero_copy.h) 让发布者在共享内存中生成业务载荷，订阅者直接读取同一个物理块。在 [Node 层](../README.md#如何使用-shm-零拷贝)可直接用 `CreateZeroCopyPublisher` 和 `CreateZeroCopySubscriber`。下文展示同一机制在底层 Transport 的用法。
 
 | 环节 | 普通 SHM | 零拷贝 SHM |
 | --- | --- | --- |

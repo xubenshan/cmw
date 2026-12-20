@@ -24,7 +24,10 @@ bool Init(const char* binary_name){
 
     //初始化 global_data
     auto global_data = common::GlobalData::Instance();
-    (void)global_data;
+    if (!global_data || !global_data->ConfigValid()) {
+        Logger::Instance()->close();
+        return false;
+    }
 
     SetState(STATE_INITIALIZED);
     std::atexit(Clear);

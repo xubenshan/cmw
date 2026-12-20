@@ -2,122 +2,138 @@
 #define CMW_NODE_PUBLISHER_H_
 
 #include <memory>
+#include <type_traits>
+#include <utility>
+
+#include <cmw/discovery/topology_manager.h>
 #include <cmw/node/publisher_base.h>
 #include <cmw/transport/transport.h>
-#include <cmw/discovery/topology_manager.h>
-#include <cmw/transport/transmitter/transmitter.h>
-#include <cmw/transport/transmitter/rtps_transmitter.h>
-#include <cmw/common/log.h>
-namespace hnu    {
-namespace cmw   {
 
-template<typename MessageT>
-class Publisher : public PublisherBase
-{
-public:
-    using TransmitterPtr = std::shared_ptr<transport::Transmitter<MessageT>>;
-    using ChangeConnection = typename discovery::Manager::ChangeConnection;
+namespace hnu {
+namespace cmw {
 
-    explicit Publisher(const RoleAttributes& role_attr);
-    virtual ~Publisher();
+// Both transmitter types share endpoint registration and shutdown, but only
+// the loaned endpoint can publish an in-place, move-only buffer.
+template <typename Tx>
+class PublisherEndpoint : public PublisherBase {
+ public:
+    using TransmitterPtr = std::shared_ptr<Tx>;
+    using ChangeConnection = discovery::Manager::ChangeConnection;
 
+    explicit PublisherEndpoint(const RoleAttributes& attr) : PublisherBase(attr) {}
+    ~PublisherEndpoint() override { Shutdown(); }
 
-    bool Init() override;
-
-    void Shutdown() override;
-
-    bool HasSubscriber() override;
-
-    void GetSubscribers(std::vector<RoleAttributes>* subscribers) override;
-
-    virtual bool Publish(const MessageT& msg);
-    virtual bool Publish(const std::shared_ptr<MessageT>& msg_ptr);
-
-private:
-    TransmitterPtr transmitter_;
-    discovery::ChannelManagerPtr channel_manager_;
-
-};
-
-template<typename MessageT>
-Publisher<MessageT>::Publisher(const RoleAttributes& role_attr)
-    : PublisherBase(role_attr) , transmitter_(nullptr) , channel_manager_(nullptr){}
-
-template<typename MessageT>
-Publisher<MessageT>::~Publisher(){
-    Shutdown();
-}
-
-template<typename MessageT>
-bool Publisher<MessageT>::Init(){
-    {
-        std::lock_guard<std::mutex> lg(lock_);
-        if(init_){
-            return true;
-        }
-        transmitter_ = transport::Transport::Instance()->CreateTransmitter<MessageT>(role_attr_);
-        if(transmitter_ == nullptr){
+    bool Init() override {
+        std::unique_lock<std::mutex> guard(lock_);
+        if (init_) return true;
+        if (transitioning_) return false;
+        if (!SupportsTransportMode(role_attr_.transport_mode,
+                                   std::is_same<Tx, transport::ZeroCopyTransmitter>::value)) {
+            AERROR << "Incompatible publisher type and transport mode on " << GetChannelName();
             return false;
         }
+        auto tx = Open();
+        if (!tx) return false;
+        role_attr_.id = tx->id().HashValue();
+        channel_manager_ = discovery::TopologyManager::Instance()->channel_manager();
+        // Discovery invokes application listeners synchronously. They may
+        // query this endpoint, so never hold its mutex during Join or Leave.
+        transitioning_ = true;
+        guard.unlock();
+        const bool joined = channel_manager_->Join(role_attr_, RoleType::ROLE_WRITER);
+        if (!joined) channel_manager_->Leave(role_attr_, RoleType::ROLE_WRITER);
+        guard.lock();
+        transitioning_ = false;
+        if (!joined) return false;
+        transmitter_ = std::move(tx);
         init_ = true;
-    }
-    this->role_attr_.id = transmitter_->id().HashValue();
-    channel_manager_ = 
-        discovery::TopologyManager::Instance()->channel_manager();
-    // The transport writer is already active and may serve several readers.
-    // A single reader leaving the topology must not disable it.
-    channel_manager_->Join(role_attr_, RoleType::ROLE_WRITER);
-    return true;
-}
-
-template<typename MessageT>
-void Publisher<MessageT>::Shutdown(){
-    {
-        std::lock_guard<std::mutex> lg(lock_);
-        if(!init_){
-            return;
-        }
-        init_ = false;
-    }
-    channel_manager_->Leave(role_attr_, RoleType::ROLE_WRITER);
-    transmitter_ = nullptr;
-    channel_manager_ = nullptr;
-}
-
-template<typename MessageT>
-bool Publisher<MessageT>::Publish(const MessageT& msg){
-    RETURN_VAL_IF(!PublisherBase::IsInit() , false);
-    auto msg_ptr = std::make_shared<MessageT>(msg);
-    return Publish(msg_ptr);
-}
-
-template<typename MessageT>
-bool Publisher<MessageT>::Publish(const std::shared_ptr<MessageT>& msg_ptr){
-    RETURN_VAL_IF(!PublisherBase::IsInit(), false);
-    return transmitter_->Transmit(msg_ptr);
-}
-
-template<typename MessageT>
-bool Publisher<MessageT>::HasSubscriber(){
-    RETURN_VAL_IF(!PublisherBase::IsInit(), false);
-    return channel_manager_->HasReader(role_attr_.channel_name);
-}
-
-template<typename MessageT>
-void Publisher<MessageT>::GetSubscribers(std::vector<RoleAttributes>* subscribers){
-    if(subscribers == nullptr){
-        return;
+        return true;
     }
 
-    if(!PublisherBase::IsInit()){
-        return;
+    void Shutdown() override {
+        std::unique_lock<std::mutex> guard(lock_);
+        if (!init_.exchange(false)) return;
+        transitioning_ = true;
+        auto tx = std::move(transmitter_);
+        guard.unlock();
+        channel_manager_->Leave(role_attr_, RoleType::ROLE_WRITER);
+        tx.reset();
+        guard.lock();
+        transitioning_ = false;
     }
 
-    channel_manager_->GetReadersOfChannel(role_attr_.channel_name , subscribers);
-}
+    bool HasSubscriber() override {
+        std::vector<RoleAttributes> matches;
+        GetSubscribers(&matches);
+        return !matches.empty();
+    }
 
-}
-}
+    void GetSubscribers(std::vector<RoleAttributes>* subscribers) override {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (init_ && subscribers) channel_manager_->GetMatchingReaders(role_attr_, subscribers);
+    }
 
+ protected:
+    // Keep the endpoint alive across an in-flight operation, including a
+    // potentially blocking SHM loan, without holding the lifecycle lock.
+    TransmitterPtr GetTransmitter() const {
+        std::lock_guard<std::mutex> guard(lock_);
+        return transmitter_;
+    }
 
+ private:
+    virtual TransmitterPtr Open() = 0;
+    bool transitioning_ = false;
+    TransmitterPtr transmitter_;
+    discovery::ChannelManagerPtr channel_manager_;
+};
+
+template <typename MessageT>
+class Publisher : public PublisherEndpoint<transport::Transmitter<MessageT>> {
+    using Base = PublisherEndpoint<transport::Transmitter<MessageT>>;
+ public:
+    using Base::Base;
+
+    virtual bool Publish(const MessageT& msg) {
+        return Publish(std::make_shared<MessageT>(msg));
+    }
+
+    virtual bool Publish(const std::shared_ptr<MessageT>& msg) {
+        auto tx = this->GetTransmitter();
+        return tx && msg && tx->Transmit(msg);
+    }
+
+ private:
+    typename Base::TransmitterPtr Open() override {
+        return transport::Transport::Instance()->CreateTransmitter<MessageT>(
+            this->role_attr_, this->role_attr_.transport_mode);
+    }
+};
+
+template <>
+class Publisher<transport::WritableLoan> final
+    : public PublisherEndpoint<transport::ZeroCopyTransmitter> {
+ public:
+    using PublisherEndpoint::PublisherEndpoint;
+
+    transport::WritableLoan Loan(size_t bytes) {
+        auto tx = GetTransmitter();
+        return tx ? tx->Loan(bytes) : transport::WritableLoan{};
+    }
+
+    bool Publish(transport::WritableLoan&& loan) {
+        auto tx = GetTransmitter();
+        return tx && tx->Publish(std::move(loan));
+    }
+
+ private:
+    TransmitterPtr Open() override {
+        return transport::Transport::Instance()->CreateZeroCopyTransmitter(role_attr_);
+    }
+};
+
+using ZeroCopyPublisher = Publisher<transport::WritableLoan>;
+
+}  // namespace cmw
+}  // namespace hnu
 #endif

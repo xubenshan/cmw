@@ -1,7 +1,9 @@
 #include <cmw/common/global_data.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <ifaddrs.h>
+#include <cerrno>
 #include <cstdlib>
 #include <mutex>
 #include <netdb.h>
@@ -38,7 +40,7 @@ std::string program_path(){
 
 GlobalData::GlobalData() {
     InitHostInfo();
-    InitConfig();
+    config_valid_ = InitConfig();
     //获取进程ID
     porcess_id_ = getpid();
 
@@ -127,21 +129,14 @@ const std::string& GlobalData::HostName() const { return host_name_; }
 
 // 读取 cmw/conf/cmw.pb.conf并解析
 bool GlobalData::InitConfig() {
-
-     std::string config_path("cmw/conf/cmw.pb.conf");
-//   bool success = config::GetCmwConfFromFile(config_path, &config_);
-//   if (success) {
-//     AINFO << "Relative cmw/conf/cmw.pb.conf found and used.";
-//     return true;
-//   }
-
-  config_path = GetAbsolutePath(WorkRoot(), "conf/cmw.pb.conf");
-  if (!config::GetCmwConfFromFile(config_path, &config_)) {
-    AERROR << "Read cmw/conf/cmw.pb.conf from absolute path failed!";
-    return false;
+  const auto config_path = GetAbsolutePath(WorkRoot(), "conf/cmw.pb.conf");
+  // A missing file is optional. A dangling link or unreadable file is an error.
+  struct stat info;
+  if (lstat(config_path.c_str(), &info) != 0 && errno == ENOENT) {
+    AINFO << "No " << config_path << ", using built-in defaults.";
+    return true;
   }
-  AINFO << "Read cmw/conf/cmw.pb.conf from absolute path sucess!";
-  return true;
+  return config::GetCmwConfFromFile(config_path, &config_);
 }
 
 const CmwConfig& GlobalData::Config() const { return config_; }

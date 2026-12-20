@@ -14,19 +14,21 @@
 
 | 入口 | 适用场景 | 框架负责的工作 | 运行示例 |
 | --- | --- | --- | --- |
-| `Node` | 编写传感器节点、规划模块等业务代码 | 注册节点和端点，默认通过 RTPS 收发，在协程中执行订阅回调 | [双订阅者测试](tests/node_test.cpp) |
+| `Node` | 编写传感器节点、规划模块等业务代码 | 统一配置 RTPS、普通 SHM 或零拷贝 SHM，在协程中执行订阅回调 | [双订阅者测试](tests/node_test.cpp) |
 | `Transport` | 显式选择传输方式、测量通信开销或自行组织处理流程 | 创建发送端和接收端，通过 RTPS 或共享内存传输，触发接收回调 | [跨进程通信测试](tests/transport_process_test.cpp)、[避障仿真](demo/robot_pipeline.cpp) |
 | `TopologyManager` | 查询某个话题由谁发布、有哪些订阅者 | 通过独立的 RTPS 通道同步节点与端点的加入和离开事件 | [拓扑发现测试](tests/topology_test.cpp) |
 
 ### 一条消息如何到达订阅回调
 
-以一个节点发布测距数据、另一个节点订阅为例。
+以默认 RTPS 模式下一个节点发布测距数据、另一个节点订阅为例。
 
 1. **创建端点。** `CreateNode` 注册节点。发布者和订阅者按话题名建立端点，`RoleAttributes` 记录节点、进程、通道 ID 和服务质量（QoS）等信息。
 2. **发布消息。** `Publisher::Publish` 在调用线程把消息交给 `Transmitter`。默认的 RTPS 发送端使用 `DataStream` 序列化消息，再通过 Fast DDS 写出。
 3. **按话题分发。** 接收端的 `RtpsDispatcher` 根据通道找到对应的 `Receiver`。同一进程中，话题和消息类型相同、QoS 兼容的订阅者可以复用底层接收端。
 4. **唤醒订阅任务。** `DataDispatcher` 将消息放入各订阅者自己的 `ChannelBuffer`，由 `DataNotifier` 通知调度器。每个订阅者可以设置独立的待处理队列长度。
 5. **执行回调。** Classic 调度器选择就绪协程，`DataVisitor` 取出消息。`Subscriber` 先把消息存入本地历史缓存 `Blocker`，再执行用户传入的回调。
+
+切换到普通 SHM 后，通道工作线程负责解码，再把消息放入各订阅独立的有界队列。零拷贝 SHM 使用相同的调度流程，队列仅传递只读借用的智能指针。两种 SHM 都由订阅协程执行用户回调，具体用法见[统一配置](#在-node-层统一配置)。
 
 直接使用 `Transport` 时，流程可以在第 3 步的接收回调结束。需要异步处理时，调用方可以像避障仿真那样，把接收回调与 `DataDispatcher`、协程任务连接起来。
 
@@ -95,7 +97,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 36 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 42 项 CTest 用例。
 
 ## 避障仿真
 
@@ -217,12 +219,81 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 | 方式 | 适用范围 | 传输过程 | 使用要点 |
 | --- | --- | --- | --- |
 | RTPS | 同进程、同机跨进程、网络可达的跨机通信 | 使用 Fast DDS 的 RTPS 接口，通过写端与读端收发序列化数据 | `Node` 默认使用此路径。跨机运行时设置 `CMW_IP` 并确认双方可以完成发现 |
-| SHM | 同一台主机上可以共享内存段的进程 | 每个通道使用有界环形队列。发送端按序发布，各接收进程独立记录读取进度 | 两端都要在 `Transport` 接口中显式选择 `OptionalMode::SHM`。支持原有序列化消息类型 |
-| SHM 零拷贝 | 同机图像、点云、固定布局传感器数据 | 发布者在共享块中直接填充载荷，订阅者借用同一块只读访问 | 显式调用 `CreateZeroCopyTransmitter` 与 `CreateZeroCopyReceiver`，详见[零拷贝图像示例](doc/shm_zero_copy.md) |
+| SHM | 同一台主机上可以共享内存段的进程 | 每个通道使用有界环形队列。发送端按序发布，各接收进程独立记录读取进度 | 两端选择 `SHM`，保留原有可序列化消息和发布订阅接口 |
+| SHM 零拷贝 | 同机图像、点云、固定布局传感器数据 | 发布者在共享块中直接填充载荷，订阅者借用同一块只读访问 | 通过 Node 借用接口或底层 Transport 借用接口使用，详见[零拷贝图像示例](doc/shm_zero_copy.md) |
 
-`Node` 目前不会根据节点位置自动切换到 SHM。使用普通 SHM 或 RTPS 时，分别调用 `CreateTransmitter<T>` 与 `CreateReceiver<T>`，为两端设置一致的话题名、通道 ID、消息类型和传输模式。完整初始化与退出流程见[跨进程通信测试](tests/transport_process_test.cpp)。
+### 在 Node 层统一配置
+
+在两端的 [`$CMW_PATH/conf/cmw.pb.conf`](conf/cmw.pb.conf) 中保留原来的 `scheduler_conf`，按需增加 `transport_conf`。下面的例子让控制指令默认走 RTPS，同机测距走普通 SHM，深度图走零拷贝 SHM。
+
+```json
+{
+  "scheduler_conf": { "routine_num": 100, "default_proc_num": 16 },
+  "transport_conf": {
+    "default_mode": "RTPS",
+    "channel_modes": {
+      "/demo/range_mm": "SHM",
+      "/camera/depth": "SHM_ZERO_COPY"
+    }
+  }
+}
+```
+
+**选择顺序为端点显式指定、话题名精确匹配、进程默认值。** 未找到配置文件、旧文件没有 `transport_conf` 或省略 `default_mode` 时，默认值均为 RTPS。文件存在却无法读取、格式错误或使用了未知模式时，`Init()` 返回 `false`，请检查日志。配置在进程首次加载全局数据时读取，改动后需重启。收发双方各自选路，框架不会根据位置自动切换、跨模式转发或在发送失败后改走其他协议。
+
+普通 SHM 与 RTPS 共享同一套消息接口。只修改上述配置，[测距示例](#编写一个测距示例)即可切到普通 SHM。也可以在代码中单独覆盖某个端点，如下所示。
+
+```cpp
+using namespace hnu::cmw;
+auto pub = sensor->CreatePublisher<std::uint64_t>("/demo/range_mm", config::SHM);
+SubscriberConfig options;
+options.channel_name = "/demo/range_mm";
+options.transport_mode = config::SHM;
+options.pending_queue_size = 8;
+auto sub = monitor->CreateSubscriber<std::uint64_t>(
+    options, [](const std::shared_ptr<std::uint64_t>& mm) {
+        std::cout << *mm << " mm\n";
+    });
+if (!pub || !sub || !pub->Publish(std::uint64_t{600})) return false;
+```
+
+- 订阅的简写是 `CreateSubscriber<T>(name, callback, config::SHM)`。也可给两端的 `RoleAttributes::transport_mode` 赋值。传入 `MODE_DEFAULT` 表示按配置选择，创建后用 `GetTransportMode()` 查看最终结果。
+- 同一个 Node 可以订阅同名话题的三种模式，每种模式只能有一个活动订阅。用 `GetSubscriber<T>(name, mode)` 取回指定订阅，省略模式时按配置查找。`Shutdown()` 后可以重建订阅。
+- `HasSubscriber()`、`HasPublisher()`、`GetSubscribers()` 和 `GetPublishers()` 按话题和模式匹配。两种 SHM 还要求主机名和 IP 一致。全量诊断可用 `ChannelManager::GetReadersOfChannel` 和 `GetWritersOfChannel`。发现事件始终走 RTPS，原 RTPS 发现报文格式保持不变。
+- 普通消息不能直接选 `SHM_ZERO_COPY`。这时创建会返回空指针。应用需要使用下方的借用类型，在共享块里生成数据。零拷贝端点也不能指定 RTPS 或普通 SHM。
 
 ### 如何使用 SHM 零拷贝
+
+在 Node 层，`CreateZeroCopyPublisher` 和 `CreateZeroCopySubscriber` 显式选择零拷贝。下面的片段假设 `sensor` 和 `monitor` 已经创建，并且在接收完成之前保持存活。
+
+```cpp
+using namespace hnu::cmw;
+struct DepthFrame {
+    std::uint64_t seq;
+    std::uint16_t depth_mm[480][640];
+};
+
+auto pub = sensor->CreateZeroCopyPublisher("/camera/depth");
+auto sub = monitor->CreateZeroCopySubscriber(
+    "/camera/depth", [](const std::shared_ptr<const transport::ReadableLoan>& sample) {
+        const auto* frame = sample->As<DepthFrame>();
+        if (frame) std::cout << frame->seq << " " << frame->depth_mm[240][320] << " mm\n";
+    });
+if (!pub || !sub) return false;
+auto loan = pub->Loan(sizeof(DepthFrame));
+if (!loan) return false;
+auto* frame = loan.Construct<DepthFrame>();
+if (!frame) return false;
+frame->seq = 1;
+for (auto& row : frame->depth_mm) {
+    for (auto& pixel : row) pixel = 600;
+}
+if (!pub->Publish(std::move(loan))) return false;
+```
+
+如果想让配置文件决定是否允许该话题使用借用接口，改用 `CreatePublisher<transport::WritableLoan>(name)` 和 `CreateSubscriber<const transport::ReadableLoan>(name, callback)`。这两种写法共用同一套实现。专用接口相当于显式指定 `SHM_ZERO_COPY`，通用接口会检查解析出的模式是否匹配。零拷贝订阅需要提供回调。
+
+**注意共享块的归还时机。** 零拷贝订阅的本地历史深度默认是 0。回调收到数据后 `HasReceived()` 可以为真，`Observe()` 不会自动保留那一帧。如确实需要历史，可主动 `SetHistoryDepth(n)`，并在不用时 `ClearData()`。待处理队列、执行中的回调、历史快照和应用保留的智能指针都会延长共享块的占用时间。发送更大帧需要扩容时，旧块仍被借用可能导致 `Loan()` 超时。
 
 零拷贝使用独立的[借用接口](transport/shm/zero_copy.h)，原有 `OptionalMode::SHM` 调用保持不变。两条路径可以并行使用，同名通道彼此隔离。需要收发双方都选择零拷贝，并约定相同的数据布局。
 
@@ -236,7 +307,7 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 **不同 SHM 通道的回调可以并行。** 每个接收进程有一个轮询线程，只检查各通道的发布进度并通知工作线程。每个活跃的「传输模式、通道 ID」组合有一个独立工作线程，负责取帧、解码和调用订阅者。图像和控制消息使用不同的话题时，耗时的图像回调不会占用控制通道的工作线程。两个回调如果访问同一份业务状态，应用需自行同步。
 
-同一模式、同一通道的本地订阅者仍共用一个读取位置，按发布顺序逐帧串行处理。一个慢订阅者仍会推迟同通道的后续回调。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
+直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程仅将消息交给各自的待处理队列。调度组有空闲工作线程时，其他订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
 
 队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后普通 SHM 的 `Transmit()` 返回 `false`，零拷贝的 `Loan()` 返回空借用，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
 
@@ -252,8 +323,8 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 | --- | --- | --- |
 | `reliability` | `RELIABLE` 使用可靠传输机制，`BEST_EFFORT` 允许尽力交付 | 可靠写端的历史窗口满时会等待确认，业务回调仍可能因待处理队列已满而跳帧 |
 | `durability` | `VOLATILE` 不为晚加入者回放历史。`TRANSIENT_LOCAL` 可在写端存活期间回放保留的样本 | `VOLATILE` 写端可在所有读端确认后释放样本。回放历史状态时，应检查数据是否仍然有效 |
-| `history` 与 `depth` | `KEEP_LAST` 按深度保留最近的样本，`KEEP_ALL` 不按深度淘汰样本 | 高频、大载荷话题应估算内存占用。订阅者的本地 `Blocker` 也使用 `depth` 初始化历史容量 |
-| `pending_queue_size` | 控制订阅协程尚未处理的消息队列 | 默认值为 1。处理较慢时可能跳过旧帧，增大队列也会增加排队延迟 |
+| `history` 与 `depth` | `KEEP_LAST` 按深度保留最近的样本，`KEEP_ALL` 不按深度淘汰样本 | 高频、大载荷话题应估算内存占用。普通消息的本地 `Blocker` 也使用 `depth` 初始化历史容量，零拷贝历史默认关闭 |
+| `pending_queue_size` | 控制订阅协程尚未处理的消息队列 | 必须大于 0，默认 1。SHM 队列满时淘汰最旧的待处理帧，增大队列也会增加排队延迟 |
 | `msg_size` | 提供 RTPS 初始缓存大小提示 | 写入时按实际序列化长度申请空间，较大的消息可以扩容 |
 
 [通用 QoS 配置](config/qos_profile.h)默认为 `KEEP_LAST`、深度 2、`RELIABLE`、`VOLATILE`。显式创建 [`SubscriberConfig`](node/node_channel_impl.h) 时，其构造函数把历史深度设为 1。进程内同一话题复用 RTPS 读端，如果后续订阅者要求的可靠性或持久性与已有读端冲突，创建会失败。
@@ -261,6 +332,8 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 ### 协程如何调度
 
 [全局配置](conf/cmw.pb.conf)使用 JSON 格式。`routine_num` 设为 100，用于初始化协程上下文池。`default_proc_num` 设为 16，用于没有专用调度配置时的默认工作线程组。
+
+Node 的 RTPS 任务名沿用 `节点名_话题名`。普通 SHM 和零拷贝 SHM 在末尾分别追加 `:shm`、`:shm_zero_copy`，以便在同一节点同时调度同名话题。
 
 自定义调度时，在首次创建调度器之前调用 `GlobalData::Instance()->SetProcessGroup(...)`，并在 `$CMW_PATH/conf/` 下放置同名的 `.conf` 文件。当前应选择 `classic` 策略，并配置至少一个有工作线程的任务组。调度器工厂会先在当前目录的 `conf/` 下查找策略，Classic 从 `$CMW_PATH/conf/` 读取任务组，注意避免两处存在内容不同的同名配置。
 
@@ -280,7 +353,7 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 ```bash
 ctest --test-dir build --output-on-failure
-ctest --test-dir build -R 'node_delivery|robot_pipeline' --output-on-failure
+ctest --test-dir build -R '^node_|robot_pipeline' --output-on-failure
 ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-failure
 ```
 
@@ -292,10 +365,11 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | SHM 回调隔离 | [阻塞与退订测试](tests/shm_dispatch_isolation_test.cpp)检查慢通道满队列时其他通道仍能交付、解除阻塞后按序恢复、退订及关闭 |
 | RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。另测序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
-| 节点与仿真 | 同一话题的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
+| Node 通信 | [配置解析与异常输入](tests/node_config_test.cpp)、[三种模式共存及订阅生命周期](tests/node_transport_test.cpp)、[跨进程双向发现与零拷贝槽位校验](tests/node_transport_process_test.cpp) |
+| 节点与仿真 | RTPS 和普通 SHM 的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 27 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 33 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量传输性能
 

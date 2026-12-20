@@ -31,6 +31,7 @@ class GlobalData {
   const std::string& HostName() const;
 
   const CmwConfig& Config() const;
+  bool ConfigValid() const { return config_valid_; }
 
   static uint64_t GenerateHashId(const std::string& name) {
     return common::Hash(name);
@@ -50,7 +51,8 @@ class GlobalData {
     bool InitConfig();
 
     // global config
-    CmwConfig config_;
+    CmwConfig config_{};
+    bool config_valid_ = false;
 
     // 运行机器的配置信息
     std::string host_ip_;

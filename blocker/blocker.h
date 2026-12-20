@@ -101,11 +101,10 @@ private:
     CallbackMap published_callbacks_;
     mutable std::mutex cb_mutex_;
 
-    MessageType dummy_msg_;
 };
 
 template <typename T>
-Blocker<T>::Blocker(const BlockerAttr& attr) : attr_(attr), dummy_msg_(){}
+Blocker<T>::Blocker(const BlockerAttr& attr) : attr_(attr){}
 
 template <typename T>
 Blocker<T>::~Blocker() {
@@ -190,7 +189,9 @@ template <typename T>
 auto Blocker<T>::GetLatestObserved() const -> const MessageType& {
     std::lock_guard<std::mutex> lock(msg_mutex_);
     if (observed_msg_queue_.empty()) {
-        return dummy_msg_;
+        // Only the by-reference API needs a default-constructible message.
+        static const MessageType empty{};
+        return empty;
     }
 
     return *observed_msg_queue_.front();
@@ -235,6 +236,7 @@ auto Blocker<T>::ObservedEnd() const -> Iterator {
 
 template <typename T>
 size_t Blocker<T>::capacity() const {
+  std::lock_guard<std::mutex> lock(msg_mutex_);
   return attr_.capacity;
 }
 
@@ -255,10 +257,8 @@ const std::string& Blocker<T>::channel_name() const {
 
 template <typename T>
 void Blocker<T>::Enqueue(const MessagePtr& msg) {
-  if (attr_.capacity == 0) {
-    return;
-  }
   std::lock_guard<std::mutex> lock(msg_mutex_);
+  if (attr_.capacity == 0) return;
   published_msg_queue_.push_front(msg);
   while (published_msg_queue_.size() > attr_.capacity) {
     published_msg_queue_.pop_back();

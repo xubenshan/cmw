@@ -1,11 +1,62 @@
 #include <cmw/discovery/specific_manager/channel_manager.h>
 #include <cmw/common/log.h>
 #include <cmw/common/global_data.h>
-#include <set>
+#include <cmw/serialize/data_stream.h>
+#include <utility>
 
 namespace hnu {
 namespace cmw {
 namespace discovery{ 
+namespace {
+
+// Graph joins publishers and subscribers by edge value. Length-prefixed
+// strings keep the two host fields unambiguous even when they contain '_'.
+std::string GraphChannel(const RoleAttributes& attr) {
+    serialize::DataStream key;
+    const auto mode = attr.DiscoveryMode();
+    key.write_args(attr.channel_id, mode);
+    if (mode != RTPS) key.write_args(attr.host_name, attr.host_ip);
+    return std::string(key.data(), key.size());
+}
+
+void GetMatchingRoles(const RoleAttributes& endpoint, MultiValueWarehouse& warehouse,
+                      ChannelManager::RoleAttrVec* matches) {
+    RETURN_IF_NULL(matches);
+    const auto mode = endpoint.DiscoveryMode();
+    const auto key = endpoint.channel_id ? endpoint.channel_id
+                                        : common::GlobalData::RegisterChannel(endpoint.channel_name);
+    std::vector<RolePtr> candidates;
+    warehouse.Search(key, &candidates);
+    for (const auto& role : candidates) {
+        const auto& peer = role->attributes();
+        if (peer.transport_mode != mode) continue;
+        if (mode != RTPS && (peer.host_ip != endpoint.host_ip ||
+                             peer.host_name != endpoint.host_name)) continue;
+        matches->push_back(peer);
+    }
+}
+
+void GetMatchingNodes(const ChannelManager::RoleAttrVec& endpoints, MultiValueWarehouse& peers,
+                      ChannelManager::RoleAttrVec* nodes) {
+    std::unordered_set<std::string> channels, names;
+    for (const auto& endpoint : endpoints) {
+        if (!channels.insert(GraphChannel(endpoint)).second) continue;
+        ChannelManager::RoleAttrVec matches;
+        GetMatchingRoles(endpoint, peers, &matches);
+        for (const auto& peer : matches) {
+            if (!names.insert(peer.node_name).second) continue;
+            RoleAttributes node;
+            node.host_name = peer.host_name;
+            node.host_ip = peer.host_ip;
+            node.process_id = peer.process_id;
+            node.node_name = peer.node_name;
+            node.node_id = peer.node_id;
+            nodes->push_back(std::move(node));
+        }
+    }
+}
+
+}  // namespace
 
 
 ChannelManager::ChannelManager() {
@@ -22,7 +73,8 @@ bool ChannelManager::Check(const RoleAttributes& attr){
     RETURN_VAL_IF(attr.channel_name.empty(),false);
     RETURN_VAL_IF(!attr.channel_id, false);
     RETURN_VAL_IF(!attr.id, false);
-    return true;
+    const auto mode = attr.DiscoveryMode();
+    return mode == RTPS || mode == SHM || mode == SHM_ZERO_COPY;
 }
 
 
@@ -110,6 +162,14 @@ void ChannelManager::GetReadersOfChannel(const std::string& channel_name,
     channel_readers_.Search(key , readers);
 }
 
+void ChannelManager::GetMatchingReaders(const RoleAttributes& writer, RoleAttrVec* readers) {
+    GetMatchingRoles(writer, channel_readers_, readers);
+}
+
+void ChannelManager::GetMatchingWriters(const RoleAttributes& reader, RoleAttrVec* writers) {
+    GetMatchingRoles(reader, channel_writers_, writers);
+}
+
 void ChannelManager::GetReadersOfNode(const std::string& node_name,
                                       RoleAttrVec* readers) {
   RETURN_IF_NULL(readers);
@@ -126,14 +186,13 @@ void ChannelManager::GetWritersOfNode(const std::string& node_name,
 
 void ChannelManager::ScanMessageType(const ChangeMsg& msg){
 
-    uint64_t key = msg.role_attr.channel_id;
     std::string role_type("reader");
     if(msg.role_type == RoleType::ROLE_WRITER){
         role_type = "writer";
     }
 
     RoleAttrVec existed_writers;
-    channel_writers_.Search(key, &existed_writers);
+    GetMatchingWriters(msg.role_attr, &existed_writers);
 
     for(auto& w_attr : existed_writers){
         if(!IsMessageTypeMatching(w_attr.message_type , msg.role_attr.message_type)){
@@ -148,7 +207,7 @@ void ChannelManager::ScanMessageType(const ChangeMsg& msg){
 
     RoleAttrVec existed_readers;
 
-    channel_readers_.Search(key, &existed_readers);
+    GetMatchingReaders(msg.role_attr, &existed_readers);
     for(auto& r_attr : existed_readers){
         if (!IsMessageTypeMatching(msg.role_attr.message_type,
                                r_attr.message_type)) {
@@ -170,8 +229,7 @@ void ChannelManager::DisposeJoin(const ChangeMsg& msg){
     Vertice v(msg.role_attr.node_name);
 
     Edge e;
-    //以channel_name作为边
-    e.set_value(msg.role_attr.channel_name);
+    e.set_value(GraphChannel(msg.role_attr));
 
     //把writer作为出发顶点，reader作为目标顶点
     if(msg.role_type == RoleType::ROLE_WRITER){
@@ -197,7 +255,7 @@ void ChannelManager::DisposeLeave(const ChangeMsg& msg){
 
     Vertice v(msg.role_attr.node_name);
     Edge e;
-    e.set_value(msg.role_attr.channel_name);
+    e.set_value(GraphChannel(msg.role_attr));
     if(msg.role_type == RoleType::ROLE_WRITER){
         auto role = std::make_shared<RoleWriter>(msg.role_attr, msg.timestamp);
         node_writers_.Remove(role->attributes().node_id , role);
@@ -211,6 +269,15 @@ void ChannelManager::DisposeLeave(const ChangeMsg& msg){
         e.set_dst(v);
     }
 
+    // Graph stores one vertex per node and direction. Other endpoints on
+    // this node may still be using the same channel and transport.
+    RoleAttrVec remaining;
+    GetMatchingRoles(msg.role_attr,
+                     msg.role_type == ROLE_WRITER ? channel_writers_ : channel_readers_,
+                     &remaining);
+    for (const auto& peer : remaining) {
+        if (peer.node_name == msg.role_attr.node_name) return;
+    }
     node_graph_.Delete(e);
 
 }
@@ -226,88 +293,19 @@ void ChannelManager::Dispose(const ChangeMsg& msg){
 
 
 void ChannelManager::GetUpstreamOfNode(const std::string& node_name,
-                                        RoleAttrVec* upstream_nodes){
+                                       RoleAttrVec* upstream_nodes) {
     RETURN_IF_NULL(upstream_nodes);
     RoleAttrVec readers;
-    //拿到node中所用的 reader
     GetReadersOfNode(node_name, &readers);
-    if(readers.empty()){
-        return;
-    }
-
-    //拿到各个reader对应的channel_name
-    std::unordered_set<std::string> channels;
-    for(auto& reader : readers){
-        channels.emplace(reader.channel_name);
-    }
-
-    //根据reader对应的channel拿到指向的writer
-    RoleAttrVec writers;
-    for(auto& channel : channels)
-    {
-        GetWritersOfChannel(channel , &writers);
-    }
-
-    //拿到每个writer所属的node
-    std::unordered_map<std::string , RoleAttributes> nodes;
-    for(auto& writer : writers)
-    {
-        RoleAttributes attr;
-        attr.host_name = writer.host_name;
-        attr.process_id = writer.process_id;
-        attr.node_name = writer.node_name;
-        attr.node_id = writer.node_id;
-        nodes[attr.node_name] = attr;
-    }
-
-    //将各个node保存到upstream_nodes中
-    for(auto& item : nodes)
-    {
-        upstream_nodes->emplace_back(item.second);
-    }
+    GetMatchingNodes(readers, channel_writers_, upstream_nodes);
 }
 
-void ChannelManager::GetDownstreamOfNode(const std::string& node_name, 
-                                         RoleAttrVec* downstream_nodes){
+void ChannelManager::GetDownstreamOfNode(const std::string& node_name,
+                                         RoleAttrVec* downstream_nodes) {
     RETURN_IF_NULL(downstream_nodes);
-
-    //根据node_name拿到此node中所有的writers
     RoleAttrVec writers;
-    GetWritersOfNode(node_name , &writers);
-    if(writers.empty()){
-        return;
-    }
-
-    //拿到各个writer对应的channel_name
-    std::unordered_set<std::string> channels;
-    for (auto& writer : writers){
-        channels.emplace(writer.channel_name);
-    }
-
-    //拿到writer对应的channel指入的reader
-    RoleAttrVec readers;
-    for(auto& channel : channels)
-    {
-        GetReadersOfChannel(channel , &readers);
-    }
-
-    //拿到每个reader所属的node
-    std::unordered_map<std::string, RoleAttributes> nodes;
-    for(auto& reader : readers){
-        RoleAttributes attr;
-        attr.host_name = reader.host_name;
-        attr.process_id = reader.process_id;
-        attr.node_name = reader.node_name;
-        attr.node_id = reader.node_id;
-        nodes[attr.node_name] = attr;
-    }
-
-    //将node保存到downstream_nodes中
-    for(auto& node : nodes)
-    {
-        downstream_nodes->emplace_back(node.second);
-    }
-
+    GetWritersOfNode(node_name, &writers);
+    GetMatchingNodes(writers, channel_readers_, downstream_nodes);
 }
 
 
@@ -324,31 +322,20 @@ void ChannelManager::OnTopoModuleLeave(const std::string& host_name,
 
     RETURN_IF(!is_discovery_started_.load())
 
-    RoleAttributes attr;
-    attr.host_name = host_name;
-    attr.process_id = process_id;
-
-    std::vector<RolePtr> writers_to_remove;
-    channel_writers_.Search(attr , &writers_to_remove);
-
-    std::vector<RolePtr> readers_to_remove;
-    channel_readers_.Search(attr, &readers_to_remove);
-
-    ChangeMsg msg;
-    for( auto& writer : writers_to_remove){
-        Convert(writer->attributes(), RoleType::ROLE_WRITER, OperateType::OPT_LEAVE,
-            &msg);
-        DisposeLeave(msg);
-        Notify(msg);
-    }
-
-    for (auto& reader : readers_to_remove) {
-        Convert(reader->attributes(), RoleType::ROLE_READER, OperateType::OPT_LEAVE,
-            &msg);
-        DisposeLeave(msg);
-        Notify(msg);
-    }
-
+    // A participant departure identifies a process, not an individual endpoint.
+    auto remove_roles = [&](MultiValueWarehouse& warehouse, RoleType type) {
+        std::vector<RolePtr> roles;
+        warehouse.GetAllRoles(&roles);
+        for (const auto& role : roles) {
+            const auto& attr = role->attributes();
+            if (attr.host_name != host_name || attr.process_id != process_id) continue;
+            ChangeMsg msg;
+            Convert(attr, type, OPT_LEAVE, &msg);
+            Dispose(msg);
+        }
+    };
+    remove_roles(channel_writers_, ROLE_WRITER);
+    remove_roles(channel_readers_, ROLE_READER);
 }
 
 

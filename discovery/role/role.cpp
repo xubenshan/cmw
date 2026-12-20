@@ -34,6 +34,12 @@ RoleWriter::RoleWriter(const RoleAttributes& attr, uint64_t timestamp_ns)
     : RoleBase(attr, timestamp_ns) {}
 
 bool RoleWriter::Match(const RoleAttributes& target_attr) const {
+  const auto mode = attributes_.DiscoveryMode();
+  if (target_attr.DiscoveryMode() != mode ||
+      (mode != RTPS && target_attr.host_ip != attributes_.host_ip)) {
+    return false;
+  }
+
   if (target_attr.channel_id != attributes_.channel_id) {
     return false;
   }

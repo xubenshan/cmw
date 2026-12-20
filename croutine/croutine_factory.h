@@ -32,15 +32,16 @@ class RoutineFactory{
 };
 
 
-template <typename M0, typename F>
-RoutineFactory CreateRoutineFactory(
-        F&& f, const std::shared_ptr<data::DataVisitor<M0>>& dv){
+template <typename M0, typename F, typename Visitor>
+RoutineFactory CreateSingleRoutineFactory(
+        F&& f, const std::shared_ptr<Visitor>& dv){
 
     RoutineFactory factory;
     factory.SetDataVisitor(dv);
     factory.create_routine = [=]() {
-        return [=]() { 
-            std::shared_ptr<M0> msg;
+        // Keep the current sample in the task, not on its suspended stack.
+        // Cancelling a sleeping callback must release the framework's loan.
+        return [=, msg = std::shared_ptr<M0>{}]() mutable {
             for(;;){
                 CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
                 if(dv->TryFetch(msg)){
@@ -56,6 +57,12 @@ RoutineFactory CreateRoutineFactory(
         };
     };
     return factory;
+}
+
+template <typename M0, typename F>
+RoutineFactory CreateRoutineFactory(
+        F&& f, const std::shared_ptr<data::DataVisitor<M0>>& dv) {
+    return CreateSingleRoutineFactory<M0>(std::forward<F>(f), dv);
 }
 
 template <typename M0, typename M1, typename F>

@@ -21,7 +21,7 @@ using hnu::cmw::SubscriberConfig;
 using hnu::cmw::config::RoleAttributes;
 using hnu::cmw::discovery::TopologyManager;
 
-bool CheckNodeDelivery() {
+bool CheckNodeDelivery(bool shm) {
     std::mutex mutex;
     std::condition_variable changed;
     std::array<bool, 2> ready{};
@@ -47,16 +47,22 @@ bool CheckNodeDelivery() {
     // Preserve duplicates in the queue so a second delivery cannot be hidden
     // by the default keep-latest policy.
     config.pending_queue_size = 8;
+    if (shm) config.transport_mode = hnu::cmw::config::SHM;
     auto source = CreateNode("source_" + suffix);
     auto first = CreateNode("first_" + suffix);
     auto second = CreateNode("second_" + suffix);
-    auto publisher = source->CreatePublisher<uint64_t>(config.channel_name);
+    auto publisher = shm ? source->CreatePublisher<uint64_t>(config.channel_name, config.transport_mode)
+                         : source->CreatePublisher<uint64_t>(config.channel_name);
     auto sub1 = first->CreateSubscriber<uint64_t>(config, listener(0));
     auto sub2 = second->CreateSubscriber<uint64_t>(config, listener(1));
     if (!publisher || !sub1 || !sub2) {
         std::cerr << "failed to create node endpoints\n";
         return false;
     }
+
+    const auto expected = shm ? hnu::cmw::config::SHM : hnu::cmw::config::RTPS;
+    if (publisher->GetTransportMode() != expected || sub1->GetTransportMode() != expected ||
+        sub2->GetTransportMode() != expected) return false;
 
     // Probe actual delivery, as joining the topology precedes DDS matching.
     const auto deadline = std::chrono::steady_clock::now() + 3s;
@@ -112,11 +118,11 @@ bool CheckNodeDelivery() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (!hnu::cmw::Init("cmw_node_test")) {
         return 1;
     }
-    const bool ok = CheckNodeDelivery();
+    const bool ok = CheckNodeDelivery(argc == 2 && std::string(argv[1]) == "shm");
     hnu::cmw::Clear();
     return ok ? 0 : 1;
 }

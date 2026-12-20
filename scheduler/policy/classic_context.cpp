@@ -1,7 +1,10 @@
 
 
 #include <cmw/scheduler/policy/classic_context.h>
+#include <algorithm>
+#include <chrono>
 #include <limits>
+#include <thread>
 
 namespace hnu    {
 namespace cmw   {
@@ -81,30 +84,31 @@ void ClassicContext::Notify(const std::string& group_name){
 }
 
 bool ClassicContext::RemoveCRoutine(const std::shared_ptr<CRoutine>& cr){
-    auto grp = cr->group_name();
-    auto prio = cr->priority();
-    auto crid = cr->id();
-    WriteLockGuard<AtomicRWLock> lk(ClassicContext::rq_locks_[grp].at(prio));
-
-    auto& croutines = ClassicContext::cr_group_[grp].at(prio);
-
-    for (auto it =croutines.begin(); it != croutines.end(); ++it){
-        if((*it)->id() == crid ){
-            auto cr = *it;
+    const auto& group = cr->group_name();
+    const auto priority = cr->priority();
+    bool removed = false;
+    {
+        WriteLockGuard<AtomicRWLock> lk(rq_locks_.at(group).at(priority));
+        auto& queue = cr_group_.at(group).at(priority);
+        // A concurrent remover may already have detached this generation.
+        auto it = std::find(queue.begin(), queue.end(), cr);
+        if (it != queue.end()) {
             cr->Stop();
-            while (!cr->Acquire())
-            {
-                std::this_thread::sleep_for(std::chrono::microseconds(1));
-                AINFO << "waiting for task " << cr->name() << " completion";
-            }
-            croutines.erase(it);
-            cr->Release();
-            return true;
+            queue.erase(it);
+            removed = true;
         }
     }
 
-    return false;
-
+    // Processor::Run owns the active routine until Resume returns and it
+    // releases the execution flag. A callback cannot wait for its own return.
+    // Other callers must wait without holding any scheduler or queue lock.
+    if (CRoutine::GetCurrentRoutine() != cr.get()) {
+        while (!cr->Acquire()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(10));
+        }
+        cr->Release();
+    }
+    return removed;
 }
 
 }

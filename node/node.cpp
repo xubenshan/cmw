@@ -14,16 +14,21 @@ Node::~Node() {}
 
 const std::string& Node::Name() const { return node_name_; }
 
-void Node::Observe(){
-    for(auto& subscriber : subscribers_){
-        subscriber.second->Observe();
+std::vector<std::shared_ptr<SubscriberBase>> Node::Subscribers() {
+    std::lock_guard<std::mutex> lock(subscribers_mutex_);
+    std::vector<std::shared_ptr<SubscriberBase>> result;
+    for (const auto& entry : subscribers_) {
+        if (entry.second) result.push_back(entry.second);
     }
+    return result;
+}
+
+void Node::Observe() {
+    for (auto& sub : Subscribers()) sub->Observe();
 }
 
 void Node::ClearData() {
-    for(auto& subscriber : subscribers_){
-        subscriber.second->ClearData();
-    }
+    for (auto& sub : Subscribers()) sub->ClearData();
 }
 
 }

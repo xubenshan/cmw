@@ -12,13 +12,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include <cmw/base/atomic_rw_lock.h>
 #include <cmw/config/scheduler_conf.h>
 #include <cmw/common/log.h>
 #include <cmw/common/macros.h>
 #include <cmw/common/types.h>
 #include <cmw/croutine/croutine.h>
 #include <cmw/croutine/croutine_factory.h>
-#include <cmw/scheduler/common/mutex_wrapper.h>
 #include <cmw/scheduler/common/pin_thread.h>
 
 
@@ -26,7 +26,6 @@ namespace hnu    {
 namespace cmw   {
 namespace scheduler {
 
-using hnu::cmw::base::AtomicHashMap;
 using hnu::cmw::base::AtomicRWLock;
 using hnu::cmw::base::ReadLockGuard;
 using hnu::cmw::croutine::CRoutine;
@@ -71,9 +70,6 @@ protected:
     Scheduler() : stop_(false) {}
 
     AtomicRWLock id_cr_lock_;
-    AtomicHashMap<uint64_t, MutexWrapper*> id_map_mutex_;
-    std::mutex cr_wl_mtx_;
-
     std::unordered_map<uint64_t, std::shared_ptr<CRoutine>> id_cr_;
     std::vector<std::shared_ptr<ProcessorContext>> pctxs_;
     std::vector<std::shared_ptr<Processor>> processors_;

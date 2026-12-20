@@ -22,6 +22,7 @@ void from_json(const nlohmann::json& j, ClassicTask& task);
 void from_json(const nlohmann::json& j, SchedGroup& group);
 void from_json(const nlohmann::json& j, ClassicConf& classic_conf);
 void from_json(const nlohmann::json& j, SchedulerConf& scheduler_conf);
+void from_json(const nlohmann::json& j, TransportConf& transport_conf);
 void from_json(const nlohmann::json& j, CmwConfig& cmw_config);
 
 }
