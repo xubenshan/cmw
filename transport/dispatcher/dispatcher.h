@@ -58,7 +58,7 @@ public:
     void RemoveListener(const RoleAttributes& self_attr,
                       const RoleAttributes& opposite_attr);
 
-    bool HasChannel(uint64_t channel_id);
+    virtual bool HasChannel(uint64_t channel_id);
 
 protected:
     std::atomic<bool> is_shutdown_;

@@ -144,7 +144,14 @@ if(BUILD_TESTING)
         target_link_libraries(cmw_test_${test} PRIVATE cmw)
         add_test(NAME ${test} COMMAND cmw_test_${test})
     endforeach()
-    set_tests_properties(shm_queue shm_slow_reader shm_reader_exit shm_concurrent
+    add_executable(cmw_test_shm_dispatch_isolation tests/shm_dispatch_isolation_test.cpp)
+    target_link_libraries(cmw_test_shm_dispatch_isolation PRIVATE cmw)
+    foreach(mode IN ITEMS shm loaned)
+        add_test(NAME shm_dispatch_isolation_${mode}
+            COMMAND cmw_test_shm_dispatch_isolation ${mode})
+    endforeach()
+    set_tests_properties(shm_dispatch_isolation_shm shm_dispatch_isolation_loaned
+        shm_queue shm_slow_reader shm_reader_exit shm_concurrent
         shm_zero_copy shm_zero_copy_process PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
         TIMEOUT 20 RUN_SERIAL TRUE)
@@ -167,6 +174,9 @@ if(CMW_BUILD_BENCHMARKS)
     add_executable(cmw_benchmark_serialize benchmark/serialize_benchmark.cpp)
     target_link_libraries(cmw_benchmark_serialize PRIVATE cmw)
 
+    add_executable(cmw_benchmark_shm_mixed benchmark/shm_mixed_benchmark.cpp)
+    target_link_libraries(cmw_benchmark_shm_mixed PRIVATE cmw)
+
     add_executable(cmw_benchmark_transport benchmark/transport_benchmark.cpp)
     target_link_libraries(cmw_benchmark_transport PRIVATE cmw)
     if(CMW_BUILD_ROS2_BENCHMARK)
@@ -187,6 +197,11 @@ if(CMW_BUILD_BENCHMARKS)
         endif()
     endif()
     if(BUILD_TESTING)
+        add_test(NAME benchmark_shm_mixed COMMAND cmw_benchmark_shm_mixed
+            --seconds 1 --delay-ms 25)
+        set_tests_properties(benchmark_shm_mixed PROPERTIES
+            ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
+            TIMEOUT 15 RUN_SERIAL TRUE LABELS "benchmark")
         foreach(mode IN ITEMS shm shm_zero_copy rtps)
             add_test(NAME benchmark_${mode}_process
                 COMMAND cmw_benchmark_transport ${mode} --mode process

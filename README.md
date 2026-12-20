@@ -95,7 +95,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 33 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 36 项 CTest 用例。
 
 ## 避障仿真
 
@@ -234,7 +234,9 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 ### 共享内存的交付与背压
 
-同一通道内的多个本地订阅者共用一个读取位置，由分发线程依次调用。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
+**不同 SHM 通道的回调可以并行。** 每个接收进程有一个轮询线程，只检查各通道的发布进度并通知工作线程。每个活跃的「传输模式、通道 ID」组合有一个独立工作线程，负责取帧、解码和调用订阅者。图像和控制消息使用不同的话题时，耗时的图像回调不会占用控制通道的工作线程。两个回调如果访问同一份业务状态，应用需自行同步。
+
+同一模式、同一通道的本地订阅者仍共用一个读取位置，按发布顺序逐帧串行处理。一个慢订阅者仍会推迟同通道的后续回调。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
 
 队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后普通 SHM 的 `Transmit()` 返回 `false`，零拷贝的 `Loan()` 返回空借用，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
 
@@ -287,12 +289,13 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
 | SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
 | SHM 零拷贝 | [借用生命周期](tests/shm_zero_copy_test.cpp)覆盖取消、跨回调持有、乱序归还、扩容和两种模式共存。[跨进程测试](tests/shm_zero_copy_process_test.cpp)逐帧核对共享段 ID、偏移与图像内容，检查异常退出后的恢复 |
+| SHM 回调隔离 | [阻塞与退订测试](tests/shm_dispatch_isolation_test.cpp)检查慢通道满队列时其他通道仍能交付、解除阻塞后按序恢复、退订及关闭 |
 | RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。另测序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | 节点与仿真 | 同一话题的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 25 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 27 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量传输性能
 
@@ -303,8 +306,10 @@ export CMW_PATH="$PWD"
 ./build/cmw_benchmark_transport rtps --mode process --size 1024 --rate 100 --count 100 --strict
 python3 benchmark/run_transport_matrix.py --output build/transport.csv
 python3 benchmark/compare_shm.py --output build/shm-pairs.csv
+./build/cmw_benchmark_shm_mixed --seconds 2 --delay-ms 25
 ```
 
+- [SHM 混合负载测试](doc/transport_benchmark.md#shm-混合负载与回调隔离)同时发送 30 Hz 图像和 100 Hz 控制消息，观察图像处理耗时变化对控制消息 P99 延迟和超出 10 ms 的比例有何影响。
 - [SHM 成对测试](doc/transport_benchmark.md#普通-shm-与零拷贝对比)在两条路径中逐帧生成和完整校验相同的业务载荷，输出每次测量和 5 轮中位数。
 - 序列化基准报告一次编码和解码往返的 P50、P99 和最大耗时。
 - 传输基准直接调用 `Transport`，测量从发布到接收回调的耗时。`process` 表示收发位于两个进程，`local` 表示位于同一进程。两者都不包含完整的 `Node` 订阅协程路径。

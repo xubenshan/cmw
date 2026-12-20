@@ -27,7 +27,7 @@ export CMW_PATH=$PWD
 | `--count` | 1000 | 发布消息数，与消费者数量之积最多 1600 万，限制精确统计的内存开销 |
 | `--rate` | 0 | 目标频率，单位 Hz。0 表示连续发送，正值使用单调时钟按绝对时间调度 |
 | `--consumers` | 1 | 同一接收进程内创建 1 到 8 个订阅者。CMW 按话题复用底层 Reader，各回调共享分发资源 |
-| `--slow-us` | 0 | 给第一个消费者的每次正式回调增加处理时间，单位微秒。其他消费者也可能因共享分发线程而排队 |
+| `--slow-us` | 0 | 给第一个消费者的每次正式回调增加处理时间，单位微秒。同话题的其他消费者仍会因串行执行而排队 |
 | `--drain-ms` | 1000 | 发送完成后允许在途消息继续到达的时间。超过窗口的消息记为未交付 |
 | `--depth` | 2 | 仅限 DDS，可靠、易失、KEEP_LAST 的历史深度，可选 1 到 64 |
 | `--fill` | 零拷贝开启，普通 SHM 关闭 | 两条 SHM 路径可用。逐帧生成随序号变化的字节图案，接收端逐字节校验 |
@@ -136,6 +136,63 @@ python3 benchmark/compare_shm.py --repeat 5 -o build/shm-pairs.csv
 汇总表每项分别取各轮中位数。`speedup` 是零拷贝与普通路径的有效投递速率之比，`cpu_saved_pct` 比较每次有效投递的收发端 CPU 时间，负值表示零拷贝开销更大。多消费者统计的是汇总投递次数。固定频率时优先比较尾延迟和 CPU 开销。不限速时同时观察吞吐和排队。不同平台的内存带宽、调度、消息尺寸和处理耗时会影响结果。
 
 [跨进程测试](../tests/shm_zero_copy_process_test.cpp)通过 Linux `/proc/self/maps` 比对两端载荷所在 System V 内存段的 ID 和相对偏移，并逐帧检查完整图像。该检查独立于基准程序，不计入性能数据。
+
+## SHM 混合负载与回调隔离
+
+[混合负载基准](../benchmark/shm_mixed_benchmark.cpp)直接调用 `Transport`。同一进程中，两个独立的发布线程按各自的绝对时间表发送消息。图像先启动，首次控制消息计划在 3 ms 后发送。接收端使用两个通道，业务代码没有额外的任务队列。
+
+| 数据流 | 模式 | 消息大小 | 目标频率 | 回调行为 |
+| --- | --- | --- | --- | --- |
+| 控制 | 普通 SHM | 64 B | 100 Hz | 记录到达时刻，校验序号、时间戳和载荷 |
+| 图像 | 零拷贝 SHM | 1 MiB | 30 Hz | 记录到达时刻，持有只读借用并等待 0、25 或 40 ms，再逐字节校验 |
+
+大小包含 8 字节序号和 8 字节单调时钟时间戳，普通 SHM 的序列化开销另计。延迟从填充数据后、调用 `Transmit()` 或 `Publish()` 前算到回调入口。图像等待时间模拟回调占用线程，未模拟算力饱和的推理过程。`control_over_10ms` 统计通信延迟严格超过一个控制周期的有效消息数。发布线程自身晚于计划的最大时间单独记录在 `*_max_release_lag_ns`。这里没有测量整车闭环控制周期。
+
+### 单次运行与版本对比
+
+先按 README 编译当前版本。如只需测试当前实现，可以运行前两条命令。对比旧版时，从 `ec48519` 导出原始代码，只加入同一份基准源码和构建目标。解压目录名应为 `cmw`，以便解析项目头文件。
+
+```bash
+export CMW_PATH="$PWD"
+./build/cmw_benchmark_shm_mixed --seconds 2 --delay-ms 25
+
+base=$(mktemp -d)
+mkdir "$base/cmw"
+git archive ec48519 | tar -x -C "$base/cmw"
+cp benchmark/shm_mixed_benchmark.cpp "$base/cmw/benchmark/"
+cat >> "$base/cmw/CMakeLists.txt" <<'CMAKE'
+
+add_executable(cmw_benchmark_shm_mixed benchmark/shm_mixed_benchmark.cpp)
+target_link_libraries(cmw_benchmark_shm_mixed PRIVATE cmw)
+CMAKE
+cmake -S "$base/cmw" -B "$base/build" -DCMAKE_BUILD_TYPE=Release \
+  -DFASTDDS_PREFIX=/opt/ros/jazzy -DBUILD_TESTING=OFF
+cmake --build "$base/build" -j4 --target cmw_benchmark_shm_mixed
+
+python3 benchmark/compare_shm_mixed.py \
+  --baseline "$base/build/cmw_benchmark_shm_mixed" \
+  --binary build/cmw_benchmark_shm_mixed --repeat 5 --seconds 2 \
+  -o build/shm-mixed.csv
+```
+
+[对比脚本](../benchmark/compare_shm_mixed.py)逐轮交替新旧版的先后顺序，每次启动独立进程。默认测 0、25、40 ms 三档。只测 25 ms 长负载时，可改用 `--delay-ms 25 --seconds 30 --repeat 1`。每次运行请使用新的输出路径。原始 CSV 保留各轮的消息计数、延迟、发布窗口、CPU、内存峰值和上下文切换。某轮发送失败、漏收、重复、乱序或内容校验失败时，脚本保留该轮记录并以非零状态退出。
+
+### AArch64 本机实测
+
+Ubuntu 24.04，Release 构建，C++14，每轮发送 2 秒，每个版本每档各 5 轮。下表分别取各轮 P50、P99 和进程 CPU 占用的中位数，超出 10 ms 的条数合并统计。每格左侧为 `ec48519`，右侧为隔离后的实现。每版本每档均按序收到 1,000 条控制消息和 300 帧图像，逐帧校验通过。
+
+| 图像回调额外等待 | 控制 P50（ms） | 控制 P99（ms） | 控制延迟超过 10 ms（条） | 进程 CPU 占用 |
+| --- | --- | --- | --- | --- |
+| 0 ms | 0.083 → 0.167 | 0.257 → 0.873 | 0 → 6 | 11.02% → 12.40% |
+| 25 ms | 10.407 → 0.162 | 51.051 → 0.455 | 538 → 18 | 5.80% → 12.49% |
+| 40 ms | 1286.634 → 0.164 | 2041.333 → 0.488 | 1000 → 0 | 5.73% → 10.80% |
+
+**30 秒连续发布。** 另用 25 ms 图像负载对每个版本各测一轮，双方都完整收到 3,000 条控制消息和 900 帧图像。控制 P99 从 28.752 ms 降至 0.656 ms，超过 10 ms 的消息从 1,439 条降至 6 条（47.97% → 0.20%）。最大延迟从 69.118 ms 增至 97.531 ms，进程 CPU 占用从 3.15% 增至 10.14%。测试机上的偶发长延迟仍然存在。
+
+- 25 ms 低于约 33.3 ms 的图像周期，旧版控制消息仍会在图像回调后排队。40 ms 超过图像周期，旧版每轮每通道只取一帧，控制通道的读取速率也随图像降到约每秒 25 条。新版图像自身仍会排队，40 ms 档图像到达延迟 P99 中位数约为 481 ms。短测发送结束后会等待积压排空，持续过载仍会触发图像通道背压。
+- **保留异常轮次。** 25 ms 档新版 5 轮的控制 P99 分别为 0.559、0.426、0.455、0.404 和 151.989 ms。18 条超过 10 ms 的消息全部出现在第 5 轮，最大延迟为 152.029 ms。同轮控制和图像发布线程也分别出现了最大约 130 ms、241 ms 的调度落后。数据表明发布侧也有抖动，无法仅凭这次测量确定根因。表中 P99 是各轮分位数的中位数，不能代表合并样本的 P99 或最坏延迟上界。
+- **资源代价。** 轻载时多一次线程唤醒，控制延迟有所上升。CPU 按进程用户态和内核态时间之和除以包含排空的测量时长计算，100% 相当于占满一个逻辑核心。旧版图像回调休眠时轮询也停止，新版继续检查其他通道。
+- [隔离回归测试](../tests/shm_dispatch_isolation_test.cpp)使用显式信号阻塞回调并压满共享环。测试要求其他通道在放行前完成交付，放行后原通道按序恢复。CTest 单独校验这些行为，避免在不同机器上使用固定的 P99 门槛。
 
 ## 共享内存高负载测试
 

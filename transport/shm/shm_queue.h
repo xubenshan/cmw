@@ -41,6 +41,8 @@ class ShmQueue : public std::enable_shared_from_this<ShmQueue> {
     static std::shared_ptr<ShmQueue> OpenLoaned(uint64_t host, uint64_t channel, bool reader);
     static std::unique_ptr<ShmQueue> OpenImpl(uint64_t host, uint64_t channel,
                                               bool reader, bool loaned);
+    // Serialize with Read/Take. Pinned loans have already been issued.
+    bool HasUnread() const { return issued_ != Published(); }
     uint8_t* Reserve(size_t size);
     bool Commit(size_t size, const MessageInfo& info);
     void ReleaseWriter();

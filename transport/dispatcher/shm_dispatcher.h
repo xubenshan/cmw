@@ -2,11 +2,11 @@
 #define CMW_TRANSPORT_DISPATCHER_SHM_DISPATCHER_H_
 
 #include <condition_variable>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 
 #include <cmw/serialize/data_stream.h>
 #include <cmw/transport/dispatcher/dispatcher.h>
@@ -21,48 +21,56 @@ class ShmDispatcher;
 using ShmDispatcherPtr = ShmDispatcher*;
 
 class ShmDispatcher : public Dispatcher {
+    enum class Mode { Serialized, Loaned };
     struct Frame {
         std::string bytes;
+        std::shared_ptr<const ReadableLoan> loan;
         uint64_t position = 0;
     };
+
+    using Callback = std::function<void(const Frame&, const MessageInfo&)>;
+    struct Channel;
+    using ChannelPtr = std::shared_ptr<Channel>;
 
  public:
     using LoanHandler = ListenerHandler<const ReadableLoan>;
 
     ~ShmDispatcher() override;
     void Shutdown() override;
+    bool HasChannel(uint64_t channel_id) override;
+    bool HasReceiver(const RoleAttributes& self);
+    void RemoveReceiver(const RoleAttributes& self);
     bool AddLoanListener(uint64_t channel, uint64_t id, LoanHandler::Listener listener);
     void RemoveLoanListener(uint64_t channel, uint64_t id);
 
     template <typename MessageT>
     bool AddListener(const RoleAttributes& self_attr,
                      const MessageListener<MessageT>& listener) {
-        return AddReader(self_attr, Decode(listener), nullptr);
+        return Add(self_attr.channel_id, Mode::Serialized, self_attr.id, Decode(listener), nullptr);
     }
 
     template <typename MessageT>
     bool AddListener(const RoleAttributes& self_attr, const RoleAttributes& opposite_attr,
                      const MessageListener<MessageT>& listener) {
-        return AddReader(self_attr, Decode(listener), &opposite_attr);
+        return Add(self_attr.channel_id, Mode::Serialized, self_attr.id,
+                   Decode(listener), &opposite_attr);
     }
 
-    template <typename MessageT, typename... Args>
-    void RemoveListener(const RoleAttributes& self_attr, const Args&... opposite) {
-        // Wait for an in-flight delivery before releasing the receiver's state.
-        std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
-        Dispatcher::RemoveListener<Frame>(self_attr, opposite...);
-        ListenerHandlerBasePtr* base = nullptr;
-        if (msg_listeners_.Get(self_attr.channel_id, &base)) {
-            auto handler = std::dynamic_pointer_cast<ListenerHandler<Frame>>(*base);
-            if (handler && handler->Empty()) queues_.erase(self_attr.channel_id);
-        }
+    template <typename MessageT>
+    void RemoveListener(const RoleAttributes& self) {
+        Remove(self.channel_id, Mode::Serialized, self.id, nullptr);
+    }
+
+    template <typename MessageT>
+    void RemoveListener(const RoleAttributes& self, const RoleAttributes& opposite) {
+        Remove(self.channel_id, Mode::Serialized, self.id, &opposite);
     }
 
  private:
     template <typename MessageT>
-    static MessageListener<Frame> Decode(const MessageListener<MessageT>& listener) {
-        return [listener](const std::shared_ptr<Frame>& frame, const MessageInfo& info) {
-            serialize::DataStream stream(frame->bytes);
+    static Callback Decode(const MessageListener<MessageT>& listener) {
+        return [listener](const Frame& frame, const MessageInfo& info) {
+            serialize::DataStream stream(frame.bytes);
             auto msg = std::make_shared<MessageT>();
             if (!stream.read(*msg) || stream.remaining() != 0) {
                 AWARN << "Invalid SHM message on channel " << info.channel_id();
@@ -72,23 +80,21 @@ class ShmDispatcher : public Dispatcher {
         };
     }
 
-    bool AddReader(const RoleAttributes& self_attr, MessageListener<Frame> listener,
-                   const RoleAttributes* opposite_attr);
-    bool ReadMessage(uint64_t channel_id);
-    bool ReadLoan(uint64_t channel_id);
+    bool Add(uint64_t channel, Mode mode, uint64_t id, Callback callback,
+             const RoleAttributes* opposite);
+    void Remove(uint64_t channel, Mode mode, uint64_t id, const RoleAttributes* opposite,
+                bool all_senders = false);
+    ChannelPtr Find(uint64_t channel, Mode mode);
     void ThreadFunc();
 
     uint64_t host_id_;
-    std::unordered_map<uint64_t, std::unique_ptr<ShmQueue>> queues_;
-    struct LoanChannel {
-        std::shared_ptr<ShmQueue> queue;
-        std::shared_ptr<LoanHandler> handler;
-    };
-    std::unordered_map<uint64_t, LoanChannel> loan_channels_;
-    // Listener callbacks may create or disable a receiver on this same thread.
-    std::recursive_mutex dispatch_mutex_;
+    // Lock order: registry, then channel. Never wait for a callback with
+    // either lock held. The polling thread owns all worker joins.
+    std::mutex registry_mutex_;
+    std::list<ChannelPtr> channels_;
+    std::condition_variable wake_;
+    std::mutex join_mutex_;
     std::thread thread_;
-    std::condition_variable_any wake_;
 
     DECLARE_SINGLETON(ShmDispatcher)
 };

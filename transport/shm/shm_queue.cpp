@@ -311,8 +311,8 @@ uint64_t ShmQueue::Published() const {
 bool ShmQueue::Read(std::string* data, MessageInfo* info, uint64_t* position) {
     if (reader_ < 0 || !data || !info) return false;
     auto& cursor = control_->slots[reader_].next;
-    const uint64_t pos = cursor.load(std::memory_order_relaxed);
-    if (pos == Published()) return false;
+    const uint64_t pos = issued_;
+    if (!HasUnread()) return false;
 
     // The cursor pins this frame AND the segment until both copies finish.
     if (!Attach(control_->Segment()) || !mapping_) return false;
@@ -323,7 +323,7 @@ bool ShmQueue::Read(std::string* data, MessageInfo* info, uint64_t* position) {
         !info->DeserializeFrom(block + sizeof(length), MessageInfo::kSize)) return false;
     data->assign(block + sizeof(length) + MessageInfo::kSize, length);
     if (position) *position = pos;
-    cursor.store(pos + 1, std::memory_order_release);
+    cursor.store(++issued_, std::memory_order_release);
     return true;
 }
 

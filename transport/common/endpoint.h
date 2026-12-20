@@ -22,7 +22,7 @@ class Endpoint
     
         const Identity& id() const{ return id_;}
         const RoleAttributes& attributes() const { return attr_;}
-        bool enabled() const { return enabled_; }
+        virtual bool enabled() const { return enabled_; }
 
     protected:
         bool enabled_;

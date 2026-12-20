@@ -1,92 +1,57 @@
 #ifndef CMW_TRANSPORT_RECEIVER_SHM_RECEIVER_H_
 #define CMW_TRANSPORT_RECEIVER_SHM_RECEIVER_H_
 
-#include <functional>
-#include <cmw/common/log.h>
 #include <cmw/transport/dispatcher/shm_dispatcher.h>
 #include <cmw/transport/receiver/receiver.h>
 
-
-namespace hnu    {
-namespace cmw   {
+namespace hnu {
+namespace cmw {
 namespace transport {
 
 template <typename M>
-class ShmReceiver : public Receiver<M>{
+class ShmReceiver : public Receiver<M> {
  public:
-  ShmReceiver(const RoleAttributes& attr,
-              const typename Receiver<M>::MessageListener& msg_listener);
-  virtual ~ShmReceiver();
+    ShmReceiver(const RoleAttributes& attr, const typename Receiver<M>::MessageListener& listener)
+        : Receiver<M>(attr, listener), dispatcher_(ShmDispatcher::Instance()) {
+        // User-supplied attributes may be reused by independent readers.
+        // Keep the public role unchanged and use the endpoint identity internally.
+        key_.channel_id = this->attr_.channel_id;
+        key_.id = this->id_.HashValue();
+    }
 
-  void Enable() override;
-  void Disable() override;
+    ~ShmReceiver() override { dispatcher_->RemoveReceiver(key_); }
 
-  void Enable(const RoleAttributes& opposite_attr) override;
-  void Disable(const RoleAttributes& opposite_attr) override;
+    // A callback may unsubscribe as soon as AddListener makes it visible.
+    // Keeping a second enabled flag or sender list here would race with it.
+    bool enabled() const override { return dispatcher_->HasReceiver(key_); }
 
-private:
+    void Enable() override { dispatcher_->AddListener<M>(key_, MakeListener()); }
+    void Disable() override { dispatcher_->RemoveListener<M>(key_); }
+
+    void Enable(const RoleAttributes& opposite) override {
+        dispatcher_->AddListener<M>(key_, opposite, MakeListener());
+    }
+
+    void Disable(const RoleAttributes& opposite) override {
+        dispatcher_->RemoveListener<M>(key_, opposite);
+    }
+
+ private:
     MessageListener<M> MakeListener() const {
-        // A signal can retain its slot through the end of dispatch. Do not
+        // The worker may still hold a subscription snapshot. Do not
         // dereference the receiver after another thread begins destroying it.
         return [callback = this->msg_listener_, attr = this->attr_](
                    const std::shared_ptr<M>& msg, const MessageInfo& info) {
-            if (callback) {
-                callback(msg, info, attr);
-            }
+            if (callback) callback(msg, info, attr);
         };
     }
 
     ShmDispatcherPtr dispatcher_;
-
+    RoleAttributes key_;
 };
 
-
-template <typename M>
-ShmReceiver<M>::ShmReceiver(
-    const RoleAttributes& attr,
-    const typename Receiver<M>::MessageListener& msg_listener)
-    : Receiver<M>(attr, msg_listener) {
-  //创建ShmDispatcher的全局单例
-  dispatcher_ = ShmDispatcher::Instance();
-}
-
-template <typename M>
-ShmReceiver<M>::~ShmReceiver() {
-  Disable();
-}
-
-
-template <typename M>
-void ShmReceiver<M>::Enable() {
-  if (this->enabled_) {
-    return;
-  }
-  this->enabled_ = dispatcher_->AddListener<M>(this->attr_, MakeListener());
-}
-
-template <typename M>
-void ShmReceiver<M>::Disable() {
-  if (!this->enabled_) {
-    return;
-  }
-
-  dispatcher_->RemoveListener<M>(this->attr_);
-  this->enabled_ = false;
-}
-
-template <typename M>
-void ShmReceiver<M>::Enable(const RoleAttributes& opposite_attr) {
-  dispatcher_->AddListener<M>(this->attr_, opposite_attr, MakeListener());
-}
-
-template <typename M>
-void ShmReceiver<M>::Disable(const RoleAttributes& opposite_attr) {
-  dispatcher_->RemoveListener<M>(this->attr_, opposite_attr);
-}
-
-}
-}
-}
-
+}  // namespace transport
+}  // namespace cmw
+}  // namespace hnu
 
 #endif
