@@ -110,6 +110,12 @@ if(BUILD_TESTING)
     set_tests_properties(blocker_reentrant PROPERTIES
         TIMEOUT 10 RUN_SERIAL TRUE)
 
+    add_executable(cmw_test_data_fusion tests/data_fusion_test.cpp)
+    target_link_libraries(cmw_test_data_fusion PRIVATE cmw)
+    add_test(NAME data_fusion COMMAND cmw_test_data_fusion)
+    set_tests_properties(data_fusion PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 10 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_serialize tests/data_stream_test.cpp)
     target_link_libraries(cmw_test_serialize PRIVATE cmw)
     add_test(NAME data_stream_regression COMMAND cmw_test_serialize)

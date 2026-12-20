@@ -57,9 +57,9 @@ class DataVisitor : public DataVisitorBase {
             }
         }
 
-        bool TryFetch(std::shared_ptr<M0>& m0, std::shared_ptr<M1>& m1,  // NOLINT
-                        std::shared_ptr<M2>& m2) {                         // NOLINT
-            if (data_fusion_->Fusion(&next_msg_index_, m0, m1, m2)) {
+        bool TryFetch(std::shared_ptr<M0>& m0, std::shared_ptr<M1>& m1,
+                      std::shared_ptr<M2>& m2, std::shared_ptr<M3>& m3) {
+            if (data_fusion_->Fusion(&next_msg_index_, m0, m1, m2, m3)) {
                 next_msg_index_++;
                 return true;
             }
