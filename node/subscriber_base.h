@@ -108,14 +108,24 @@ protected:
 template <typename MessageT>
 class ReceiverManager{
     public:
-        ~ReceiverManager() { receiver_map_.clear(); }
-    
         auto GetReceiver(const RoleAttributes& role_attr,
                          const std::shared_ptr<data::PendingQueue<MessageT>>& queue = nullptr) ->
                 typename std::shared_ptr<transport::Receiver<MessageT>>;
+
+        void ReleaseReceiver(transport::EndpointPtr& receiver) {
+            // Serialize the last disconnect with opening another reader for
+            // this topic. No other owner may inherit the old reader's QoS.
+            std::lock_guard<std::mutex> lock(receiver_map_mutex_);
+            auto it = receiver_map_.find(receiver->attributes().channel_name);
+            receiver.reset();
+            if (it != receiver_map_.end() && it->second.expired()) receiver_map_.erase(it);
+        }
+
     private:
-        std::unordered_map<std::string, 
-                    typename std::shared_ptr<transport::Receiver<MessageT>>> receiver_map_;
+        // Subscribers own their receiver. The lookup table never extends
+        // its lifetime beyond the last subscriber.
+        std::unordered_map<std::string,
+                           std::weak_ptr<transport::Receiver<MessageT>>> receiver_map_;
         std::mutex receiver_map_mutex_;
         DECLARE_SINGLETON(ReceiverManager<MessageT>)
 };
@@ -133,9 +143,10 @@ auto ReceiverManager<MessageT>::GetReceiver(
     std::lock_guard<std::mutex> lg(receiver_map_mutex_);
     const std::string& channel_name = role_attr.channel_name;
     //确保一个channel只有一个receiver
-    auto existing = receiver_map_.find(channel_name);
-    if (existing != receiver_map_.end()) {
-        const auto& active = existing->second->attributes().qos_profile;
+    auto it = receiver_map_.find(channel_name);
+    auto existing = it == receiver_map_.end() ? nullptr : it->second.lock();
+    if (existing) {
+        const auto& active = existing->attributes().qos_profile;
         transport::RtpsReaderAttributes current, requested;
         if (!transport::AttributesFiller::FillInReaderAttr(channel_name, active, &current) ||
             !transport::AttributesFiller::FillInReaderAttr(channel_name, role_attr.qos_profile, &requested) ||
@@ -145,7 +156,7 @@ auto ReceiverManager<MessageT>::GetReceiver(
             return nullptr;
         }
         if (queue) data::DataDispatcher<MessageT>::Instance()->AddQueue(role_attr.channel_id, queue);
-        return existing->second;
+        return existing;
     }
     // Install the first queue before the RTPS reader can replay history.
     if (queue) data::DataDispatcher<MessageT>::Instance()->AddQueue(role_attr.channel_id, queue);
@@ -157,7 +168,7 @@ auto ReceiverManager<MessageT>::GetReceiver(
                                 subscriber_attr.channel_id, msg);
                             }, RTPS);
     if (receiver) {
-        receiver_map_.emplace(channel_name, receiver);
+        receiver_map_[channel_name] = receiver;
     }
     return receiver;
 

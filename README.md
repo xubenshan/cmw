@@ -359,7 +359,9 @@ if (!pub->Publish(std::move(loan))) return false;
 | `fanout_wait_capacity` | 多个本地订阅共享接收路径时，每个 `BLOCK` 订阅额外允许等待的帧数 | 默认 8。设为 0 时恢复同步等待，慢订阅可能阻塞同话题的其他订阅 |
 | `msg_size` | 提供 RTPS 初始缓存大小提示 | 写入时按实际序列化长度申请空间，较大的消息可以扩容 |
 
-[通用 QoS 配置](config/qos_profile.h)默认为 `KEEP_LAST`、深度 2、`RELIABLE`、`VOLATILE`。显式创建 [`SubscriberConfig`](node/node_channel_impl.h) 时，其构造函数把历史深度设为 1。进程内同一话题复用 RTPS 读端，如果后续订阅者要求的可靠性或持久性与已有读端冲突，创建会失败。
+[通用 QoS 配置](config/qos_profile.h)默认为 `KEEP_LAST`、深度 2、`RELIABLE`、`VOLATILE`。显式创建 [`SubscriberConfig`](node/node_channel_impl.h) 时，其构造函数把历史深度设为 1。进程内同一话题复用 RTPS 读端。如果新订阅要求的可靠性或持久性与现有读端冲突，创建会失败。
+
+最后一个本地监听者退出后，CMW 会回收该话题的 RTPS 读端。此时可以用不同的 QoS [重新订阅](tests/node_test.cpp)。若同一话题还有直接使用 `Transport` 的接收端，底层读端会继续服务它。通常退订时同步回收资源。在 Fast DDS 接收回调中关闭最后一个监听者时，由后台线程完成回收，避免等待当前回调自身结束。`Clear()` 会等待后台回收完成。
 
 ### 选择队列溢出策略
 

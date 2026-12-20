@@ -341,7 +341,11 @@ void Subscriber<MessageT>::StopTask(std::unique_lock<std::mutex>& lock) {
     queue_->Close();
     UpdateFanout(false);
     if (receiver_) channel_manager_->Leave(role_attr_, RoleType::ROLE_READER);
-    receiver_.reset();
+    if (receiver_ && role_attr_.transport_mode == RTPS) {
+        ReceiverManager<MessageT>::Instance()->ReleaseReceiver(receiver_);
+    } else {
+        receiver_.reset();
+    }
     scheduler::Instance()->RemoveTask(croutine_name_);
     if (kLoaned) ClearData();
     lock.lock();

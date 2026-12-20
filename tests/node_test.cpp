@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -20,6 +22,93 @@ using hnu::cmw::CreateNode;
 using hnu::cmw::SubscriberConfig;
 using hnu::cmw::config::RoleAttributes;
 using hnu::cmw::discovery::TopologyManager;
+using hnu::cmw::transport::RtpsDispatcher;
+using hnu::cmw::transport::Transport;
+
+// Count frames reaching the decoder independently of Node callbacks.
+std::atomic<int> decoded_while_closed{0};
+struct Probe : hnu::cmw::serialize::Serializable {
+    uint64_t value = 0;
+    void serialize(hnu::cmw::serialize::DataStream& stream) const override {
+        stream.write(value);
+    }
+    bool unserialize(hnu::cmw::serialize::DataStream& stream) override {
+        if (!stream.read(value)) return false;
+        if (value == 1) ++decoded_while_closed;
+        return true;
+    }
+};
+
+bool CheckRtpsRelease() {
+    const auto suffix = std::to_string(getpid());
+    SubscriberConfig options;
+    options.channel_name = "/cmw/test/reader_release/" + suffix;
+    options.transport_mode = hnu::cmw::config::RTPS;
+    auto tx = CreateNode("release_tx_" + suffix);
+    auto rx = CreateNode("release_rx_" + suffix);
+    auto pub = tx->CreatePublisher<Probe>(options.channel_name);
+    if (!pub) return false;
+    auto* dispatcher = RtpsDispatcher::Instance();
+    auto received = std::make_shared<std::atomic<int>>(-1);
+    auto callback = [received](const std::shared_ptr<Probe>& frame) {
+        received->store(static_cast<int>(frame->value));
+    };
+    auto send_until = [&](int value) {
+        Probe frame;
+        frame.value = value;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        do {
+            if (!pub->Publish(frame)) return false;
+            std::this_thread::sleep_for(10ms);
+            if (received->load() == value) return true;
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+
+    auto first = rx->CreateSubscriber<Probe>(options, callback);
+    if (!first || !send_until(0)) return false;
+    const auto channel = first->ChannelId();
+    options.qos_profile.reliability = hnu::cmw::config::RELIABILITY_BEST_EFFORT;
+    if (tx->CreateSubscriber<Probe>(options, callback)) return false;
+    first->Shutdown();
+    if (dispatcher->HasChannel(channel) || pub->HasSubscriber()) return false;
+    Probe frame;
+    frame.value = 1;
+    for (int i = 0; i < 5; ++i) {
+        if (!pub->Publish(frame)) return false;
+    }
+    std::this_thread::sleep_for(50ms);
+    if (decoded_while_closed != 0 || received->load() != 0) return false;
+
+    // The previous QoS must no longer reserve this topic. A direct receiver
+    // shares the new DDS reader and must survive the last Node unsubscribe.
+    auto replacement = rx->CreateSubscriber<Probe>(options, callback);
+    if (!replacement || !send_until(2)) return false;
+    auto attr = options.Attributes();
+    attr.channel_id = channel;
+    auto direct = Transport::Instance()->CreateReceiver<Probe>(
+        attr, [callback](const auto& msg, const auto&, const auto&) { callback(msg); });
+    if (!direct) return false;
+    replacement->Shutdown();
+    if (!dispatcher->HasChannel(channel) || !send_until(3)) return false;
+    direct.reset();
+    if (dispatcher->HasChannel(channel) || decoded_while_closed != 0) return false;
+
+    // A synchronous transport callback must not delete its own DDS reader
+    // while Fast DDS is still using it. Wait until Disable() has returned.
+    auto self = std::make_shared<std::weak_ptr<hnu::cmw::transport::Receiver<Probe>>>();
+    auto self_closing = Transport::Instance()->CreateReceiver<Probe>(
+        attr, [self, received](const auto& msg, const auto&, const auto&) {
+            if (msg->value != 4) return;
+            if (auto receiver = self->lock()) {
+                receiver->Disable();
+                received->store(4);
+            }
+        });
+    if (!self_closing) return false;
+    *self = self_closing;
+    return send_until(4) && !dispatcher->HasChannel(channel);
+}
 
 bool CheckNodeDelivery(bool shm) {
     std::mutex mutex;
@@ -122,7 +211,8 @@ int main(int argc, char** argv) {
     if (!hnu::cmw::Init("cmw_node_test")) {
         return 1;
     }
-    const bool ok = CheckNodeDelivery(argc == 2 && std::string(argv[1]) == "shm");
+    const bool shm = argc == 2 && std::string(argv[1]) == "shm";
+    const bool ok = CheckNodeDelivery(shm) && (shm || CheckRtpsRelease());
     hnu::cmw::Clear();
     return ok ? 0 : 1;
 }

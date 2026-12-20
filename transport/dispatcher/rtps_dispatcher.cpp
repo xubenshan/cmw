@@ -5,26 +5,39 @@
 namespace hnu    {
 namespace cmw   {
 namespace transport {
+namespace {
+
+// Fast DDS owns the calling thread and can still be using its reader.
+thread_local bool in_rtps_callback = false;
+struct CallbackScope {
+    bool previous = in_rtps_callback;
+    CallbackScope() { in_rtps_callback = true; }
+    ~CallbackScope() { in_rtps_callback = previous; }
+};
+
+}  // namespace
 
 RtpsDispatcher::RtpsDispatcher() : participant_(nullptr) {}
 RtpsDispatcher::~RtpsDispatcher() { Shutdown(); }
 
 void RtpsDispatcher::Shutdown() {
-  if (is_shutdown_.exchange(true)) {
-    return;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(readers_mutex_);
-    for (auto& item : readers_) {
-      if (item.second.reader != nullptr) {
-        RTPSDomain::removeRTPSReader(item.second.reader);
-      }
+    decltype(readers_) closing;
+    {
+        std::lock_guard<std::mutex> lock(readers_mutex_);
+        if (is_shutdown_.exchange(true)) return;
+        closing.swap(readers_);
     }
-    readers_.clear();
-  }
+    retired_ready_.notify_one();
+    if (remover_.joinable()) remover_.join();
+    for (auto& item : closing) {
+        RTPSDomain::removeRTPSReader(item.second.reader);
+    }
+    participant_.reset();
+}
 
-  participant_ = nullptr;
+bool RtpsDispatcher::HasChannel(uint64_t channel_id) {
+    std::lock_guard<std::mutex> lock(readers_mutex_);
+    return readers_.count(channel_id) != 0;
 }
 
 bool RtpsDispatcher::AddReader(const RoleAttributes& self_attr,
@@ -38,11 +51,11 @@ bool RtpsDispatcher::AddReader(const RoleAttributes& self_attr,
     if (is_shutdown_.load() || !participant_) {
         return false;
     }
-    auto connect = [&] {
+    auto connect = [&](Reader& entry) {
         if (opposite_attr) {
-            Dispatcher::AddListener<std::string>(self_attr, *opposite_attr, listener);
+            entry.listeners->Connect(self_attr.id, opposite_attr->id, listener);
         } else {
-            Dispatcher::AddListener<std::string>(self_attr, listener);
+            entry.listeners->Connect(self_attr.id, listener);
         }
     };
     const auto& endpoint = attr.ratt.endpoint;
@@ -53,7 +66,7 @@ bool RtpsDispatcher::AddReader(const RoleAttributes& self_attr,
             it->second.durability != endpoint.durabilityKind) {
             return false;
         }
-        connect();
+        connect(it->second);
         return true;
     }
     auto* participant = participant_->fastrtps_participant();
@@ -63,9 +76,16 @@ bool RtpsDispatcher::AddReader(const RoleAttributes& self_attr,
     Reader entry;
     entry.reliability = endpoint.reliabilityKind;
     entry.durability = endpoint.durabilityKind;
+    // Bind to this reader generation, not a permanent channel registry. A
+    // draining DDS reader must never dispatch into a reopened topic.
+    entry.listeners = std::make_shared<ListenerHandler<std::string>>();
     entry.reader_listener = std::make_shared<ReaListener>(
-        std::bind(&RtpsDispatcher::OnMessage, this, std::placeholders::_1,
-                  std::placeholders::_2, std::placeholders::_3), self_attr.channel_name);
+        [this, listeners = entry.listeners](uint64_t, const std::shared_ptr<std::string>& bytes,
+                                            const MessageInfo& info) {
+            if (is_shutdown_.load()) return;
+            CallbackScope scope;
+            listeners->Run(bytes, info);
+        }, self_attr.channel_name);
     entry.mp_history = std::make_unique<ReaderHistory>(attr.hatt);
     entry.reader = RTPSDomain::createRTPSReader(
         participant, attr.ratt, entry.mp_history.get(), entry.reader_listener.get());
@@ -73,34 +93,57 @@ bool RtpsDispatcher::AddReader(const RoleAttributes& self_attr,
         return false;
     }
     // A new transient-local reader may receive samples during registration.
-    connect();
+    connect(entry);
     if (!participant->registerReader(entry.reader, attr.Tatt, attr.Rqos)) {
         RTPSDomain::removeRTPSReader(entry.reader);
-        if (opposite_attr) {
-            Dispatcher::RemoveListener<std::string>(self_attr, *opposite_attr);
-        } else {
-            Dispatcher::RemoveListener<std::string>(self_attr);
-        }
         return false;
     }
     readers_.emplace(self_attr.channel_id, std::move(entry));
     return true;
 }
 
-void RtpsDispatcher::OnMessage(uint64_t channel_id,
-                               const std::shared_ptr<std::string>& msg_str,
-                               const MessageInfo& msg_info) {
-    if (is_shutdown_.load()) {
-    return;
-  }     
+void RtpsDispatcher::RemoveReader(const RoleAttributes& self, const RoleAttributes* opposite) {
+    std::unique_lock<std::mutex> lock(readers_mutex_);
+    auto it = readers_.find(self.channel_id);
+    if (it == readers_.end()) return;
+    auto& listeners = it->second.listeners;
+    if (opposite) {
+        listeners->Disconnect(self.id, opposite->id);
+    } else {
+        listeners->Disconnect(self.id);
+    }
+    if (!listeners->Empty()) return;
 
-  ListenerHandlerBasePtr* handler_base = nullptr;
-  if (msg_listeners_.Get(channel_id, &handler_base)) {
-    auto handler =
-        std::dynamic_pointer_cast<ListenerHandler<std::string>>(*handler_base);
-    //根据信号执行注册的槽函数
-    handler->Run(msg_str, msg_info);
-  }
+    // Keep the history and listener alive until Fast DDS releases the reader.
+    // Neither wait for callbacks under the registry lock nor remove a reader
+    // from inside its own callback.
+    if (in_rtps_callback) {
+        if (!remover_.joinable()) {
+            remover_ = std::thread(&RtpsDispatcher::DrainRetired, this);
+        }
+        retired_.push_back(std::move(it->second));
+        readers_.erase(it);
+        retired_ready_.notify_one();
+        return;
+    }
+    auto participant = participant_;
+    auto closing = std::move(it->second);
+    readers_.erase(it);
+    lock.unlock();
+    RTPSDomain::removeRTPSReader(closing.reader);
+}
+
+void RtpsDispatcher::DrainRetired() {
+    std::unique_lock<std::mutex> lock(readers_mutex_);
+    for (;;) {
+        retired_ready_.wait(lock, [this] { return is_shutdown_.load() || !retired_.empty(); });
+        if (retired_.empty()) return;
+        auto closing = std::move(retired_.front());
+        retired_.pop_front();
+        lock.unlock();
+        RTPSDomain::removeRTPSReader(closing.reader);
+        lock.lock();
+    }
 }
 
 }
