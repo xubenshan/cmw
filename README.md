@@ -95,7 +95,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 29 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 33 项 CTest 用例。
 
 ## 避障仿真
 
@@ -217,17 +217,28 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 | 方式 | 适用范围 | 传输过程 | 使用要点 |
 | --- | --- | --- | --- |
 | RTPS | 同进程、同机跨进程、网络可达的跨机通信 | 使用 Fast DDS 的 RTPS 接口，通过写端与读端收发序列化数据 | `Node` 默认使用此路径。跨机运行时设置 `CMW_IP` 并确认双方可以完成发现 |
-| SHM | 同一台主机上可以共享内存段的进程 | 每个通道使用有界环形队列。发送端按序发布，各接收进程独立记录读取进度 | 两端都要在 `Transport` 接口中显式选择 `OptionalMode::SHM`。当前实现仍包含序列化和内存拷贝 |
+| SHM | 同一台主机上可以共享内存段的进程 | 每个通道使用有界环形队列。发送端按序发布，各接收进程独立记录读取进度 | 两端都要在 `Transport` 接口中显式选择 `OptionalMode::SHM`。支持原有序列化消息类型 |
+| SHM 零拷贝 | 同机图像、点云、固定布局传感器数据 | 发布者在共享块中直接填充载荷，订阅者借用同一块只读访问 | 显式调用 `CreateZeroCopyTransmitter` 与 `CreateZeroCopyReceiver`，详见[零拷贝图像示例](doc/shm_zero_copy.md) |
 
-`Node` 目前不会根据节点位置自动切换到 SHM。直接使用底层接口时，分别调用 `CreateTransmitter<T>` 与 `CreateReceiver<T>`，为两端设置一致的话题名、通道 ID、消息类型和传输模式。完整初始化与退出流程见[跨进程通信测试](tests/transport_process_test.cpp)。
+`Node` 目前不会根据节点位置自动切换到 SHM。使用普通 SHM 或 RTPS 时，分别调用 `CreateTransmitter<T>` 与 `CreateReceiver<T>`，为两端设置一致的话题名、通道 ID、消息类型和传输模式。完整初始化与退出流程见[跨进程通信测试](tests/transport_process_test.cpp)。
+
+### 如何使用 SHM 零拷贝
+
+零拷贝使用独立的[借用接口](transport/shm/zero_copy.h)，原有 `OptionalMode::SHM` 调用保持不变。两条路径可以并行使用，同名通道彼此隔离。需要收发双方都选择零拷贝，并约定相同的数据布局。
+
+1. 发送端调用 `auto loan = tx->Loan(bytes)`，检查借用成功后，让数据源直接填充 `loan.data()`。也可用 `loan.Construct<T>()` 在块内构造满足要求的固定布局对象。
+2. 调用 `tx->Publish(std::move(loan))` 后停止使用写指针。未发布的借用离开作用域时自动取消。
+3. 接收回调通过 `std::shared_ptr<const ReadableLoan>` 读取 `data()` 和 `size()`。异步任务应持有该智能指针直至处理完成。所有读端都归还后，发送端才能复用此块。
+
+业务载荷从写借用到读回调不经过 `DataStream`，不复制整帧。已有私有缓冲区再复制进借用块仍会发生一次业务拷贝。含 `std::vector`、`std::string` 或裸指针的对象应使用普通 SHM，或先改为双方约定的连续内存布局。[接口与生命周期](doc/shm_zero_copy.md)介绍了固定尺寸深度图和变长数据的用法。
 
 ### 共享内存的交付与背压
 
-同一通道中，每个接收进程只占用一个读取位置，进程内的多个订阅者由分发线程依次调用。读端将消息和元数据复制到本地后推进读取位置。所有活跃读端复制完某个块，写端才可复用它。晚加入的订阅者从注册后的新消息开始接收。
+同一通道内的多个本地订阅者共用一个读取位置，由分发线程依次调用。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
 
-队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后 `Transmit()` 返回 `false`，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
+队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后普通 SHM 的 `Transmit()` 返回 `false`，零拷贝的 `Loan()` 返回空借用，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
 
-- 容量根据序列化后的大小分档，最多 512 块，单条上限 32 MiB。每通道最多注册 64 个接收进程。SHM 的容量与等待策略独立于下表的 DDS QoS 设置。
+- 容量按序列化大小或借用字节数分档，最多 512 块，单条上限 32 MiB。每通道最多 64 个读端槽位。SHM 的容量与等待策略独立于下表的 DDS QoS 设置。
 - 两端需要使用相同的 Linux 用户、主机 IP 配置和 IPC 命名空间，并共享 `/dev/shm`。请在初始化通信端点前完成 `fork()`。升级时需要同时更新并重启 SHM 收发端，旧版按块索引通知的进程无法与新版互通。
 - 详见[共享内存队列实现](transport/shm/shm_queue.cpp)和[慢消费者复测方法](doc/transport_benchmark.md#共享内存高负载测试)。
 
@@ -275,12 +286,13 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | --- | --- |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
 | SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
+| SHM 零拷贝 | [借用生命周期](tests/shm_zero_copy_test.cpp)覆盖取消、跨回调持有、乱序归还、扩容和两种模式共存。[跨进程测试](tests/shm_zero_copy_process_test.cpp)逐帧核对共享段 ID、偏移与图像内容，检查异常退出后的恢复 |
 | RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。另测序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | 节点与仿真 | 同一话题的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 23 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 25 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量传输性能
 
@@ -290,8 +302,10 @@ export CMW_PATH="$PWD"
 ./build/cmw_benchmark_transport shm --mode process --size 1024 --rate 100 --count 100 --strict
 ./build/cmw_benchmark_transport rtps --mode process --size 1024 --rate 100 --count 100 --strict
 python3 benchmark/run_transport_matrix.py --output build/transport.csv
+python3 benchmark/compare_shm.py --output build/shm-pairs.csv
 ```
 
+- [SHM 成对测试](doc/transport_benchmark.md#普通-shm-与零拷贝对比)在两条路径中逐帧生成和完整校验相同的业务载荷，输出每次测量和 5 轮中位数。
 - 序列化基准报告一次编码和解码往返的 P50、P99 和最大耗时。
 - 传输基准直接调用 `Transport`，测量从发布到接收回调的耗时。`process` 表示收发位于两个进程，`local` 表示位于同一进程。两者都不包含完整的 `Node` 订阅协程路径。
 - 批量脚本默认运行 10 组，添加 `--full` 可运行 240 组。输出文件必须是新文件，再次运行时请换一个文件名。

@@ -11,6 +11,7 @@
 #include <cmw/serialize/data_stream.h>
 #include <cmw/transport/dispatcher/dispatcher.h>
 #include <cmw/transport/shm/shm_queue.h>
+#include <cmw/transport/shm/zero_copy.h>
 
 namespace hnu {
 namespace cmw {
@@ -26,8 +27,12 @@ class ShmDispatcher : public Dispatcher {
     };
 
  public:
+    using LoanHandler = ListenerHandler<const ReadableLoan>;
+
     ~ShmDispatcher() override;
     void Shutdown() override;
+    bool AddLoanListener(uint64_t channel, uint64_t id, LoanHandler::Listener listener);
+    void RemoveLoanListener(uint64_t channel, uint64_t id);
 
     template <typename MessageT>
     bool AddListener(const RoleAttributes& self_attr,
@@ -70,10 +75,16 @@ class ShmDispatcher : public Dispatcher {
     bool AddReader(const RoleAttributes& self_attr, MessageListener<Frame> listener,
                    const RoleAttributes* opposite_attr);
     bool ReadMessage(uint64_t channel_id);
+    bool ReadLoan(uint64_t channel_id);
     void ThreadFunc();
 
     uint64_t host_id_;
     std::unordered_map<uint64_t, std::unique_ptr<ShmQueue>> queues_;
+    struct LoanChannel {
+        std::shared_ptr<ShmQueue> queue;
+        std::shared_ptr<LoanHandler> handler;
+    };
+    std::unordered_map<uint64_t, LoanChannel> loan_channels_;
     // Listener callbacks may create or disable a receiver on this same thread.
     std::recursive_mutex dispatch_mutex_;
     std::thread thread_;

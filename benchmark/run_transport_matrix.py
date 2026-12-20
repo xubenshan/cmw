@@ -19,20 +19,29 @@ TRANSPORTS = ("shm", "rtps")
 SIZES = (64, 1024, 65536, 1048576, 4194304)
 
 
-def cases(full, with_ros2=False):
-    transports = TRANSPORTS + ("ros2",) if with_ros2 else TRANSPORTS
+def cases(full, with_ros2=False, shm_compare=False):
     if full:
-        yield from itertools.product(
-            transports, ("local", "process"), SIZES, (1, 2, 4, 8), (100, 1000, 0)
-        )
+        workloads = list(itertools.product(
+            ("local", "process"), SIZES, (1, 2, 4, 8), (100, 1000, 0)
+        ))
     else:
-        # Compare both transports under the same five workloads.
-        for transport in transports:
+        workloads = [
+            (mode, size, consumers, 100)
             for size, (mode, consumers) in zip(SIZES, (
                 ("local", 1), ("process", 2), ("local", 2),
                 ("process", 1), ("process", 1),
-            )):
-                yield transport, mode, size, consumers, 100
+            ))
+        ]
+    if shm_compare:
+        # Run each pair back-to-back with identical payload generation and checks.
+        for workload in workloads:
+            yield ("shm",) + workload
+            yield ("shm_zero_copy",) + workload
+        return
+    transports = TRANSPORTS + ("ros2",) if with_ros2 else TRANSPORTS
+    for transport in transports:
+        for workload in workloads:
+            yield (transport,) + workload
 
 
 def append_result(path, columns, row):
@@ -94,6 +103,10 @@ def run_case(args, case, repeat):
         "--count", str(args.count), "--rate", str(rate),
         "--consumers", str(consumers), "--slow-us", str(args.slow_us),
     ]
+    if args.shm_compare:
+        command.append("--fill")
+    if args.strict:
+        command.append("--strict")
     # Include startup, discovery and drain time in addition to the intended load.
     duration = (args.count / rate if rate else 0) + args.count * consumers * args.slow_us / 1e6
     timeout = args.timeout or (30 + 2 * duration)
@@ -142,7 +155,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", required=True, type=Path, help="new CSV file")
     parser.add_argument("--binary", type=Path, default=ROOT / "build/cmw_benchmark_transport")
-    parser.add_argument("--ros2-binary", type=Path, help="add the optional ROS 2 comparison")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--ros2-binary", type=Path, help="add the optional ROS 2 comparison")
+    comparison.add_argument("--shm-compare", action="store_true",
+                            help="compare shm --fill and shm_zero_copy on identical frames")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail a run on lost, duplicate or out-of-order deliveries")
     parser.add_argument("--full", action="store_true", help="run 240 cases instead of 10")
     parser.add_argument("--repeat", type=int, default=1, help="matrix repetitions (default 1)")
     parser.add_argument("--count", type=int, help="messages per case (smoke 20, full 100)")
@@ -175,7 +193,7 @@ def main():
     columns = []
     failures = 0
     anomalies = 0
-    matrix = list(cases(args.full, args.ros2_binary is not None))
+    matrix = list(cases(args.full, args.ros2_binary is not None, args.shm_compare))
     total = len(matrix) * args.repeat
     for repeat in range(1, args.repeat + 1):
         for index, case in enumerate(matrix, 1):

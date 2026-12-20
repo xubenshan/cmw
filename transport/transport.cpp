@@ -14,6 +14,20 @@ Transport::Transport()
 
 Transport::~Transport() { Shutdown(); }
 
+std::shared_ptr<ZeroCopyTransmitter> Transport::CreateZeroCopyTransmitter(
+    const RoleAttributes& attr) {
+    if (is_shutdown_.load()) return nullptr;
+    auto tx = std::make_shared<ZeroCopyTransmitter>(attr);
+    return tx->enabled() ? tx : nullptr;
+}
+
+std::shared_ptr<ZeroCopyReceiver> Transport::CreateZeroCopyReceiver(
+    const RoleAttributes& attr, ZeroCopyReceiver::Listener listener) {
+    if (is_shutdown_.load()) return nullptr;
+    auto rx = std::make_shared<ZeroCopyReceiver>(attr, std::move(listener));
+    return rx->enabled() ? rx : nullptr;
+}
+
 void Transport::Shutdown()
 {
     if(is_shutdown_.exchange(true)){

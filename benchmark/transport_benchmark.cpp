@@ -128,7 +128,7 @@ void PrintReport(const Options& opt, const SendReport& tx, const Usage& rx, uint
         << " mode=" << opt.mode << " sender_pid=" << tx.pid << " receiver_pid=" << getpid()
         << " payload_bytes=" << opt.bytes << " consumers=" << opt.consumers
         << " rate_hz=" << opt.rate << " slow_us=" << opt.slow_us
-        << " rtps_depth=" << (opt.transport == "shm" ? 0 : opt.depth)
+        << " rtps_depth=" << (opt.SharedMemory() ? 0 : opt.depth)
         << " drain_ms=" << opt.drain_ms
         << " delivery_status=" << (s.invalid ? "invalid" : s.lost ? "partial" :
                                    s.duplicates || s.out_of_order ? "anomalies" : "complete")
@@ -151,6 +151,7 @@ void PrintReport(const Options& opt, const SendReport& tx, const Usage& rx, uint
     // In local mode getrusage measures the whole process. Count it once under rx.
     PrintUsage(out, "tx", opt.mode == "local" ? Usage{} : tx.usage, tx.elapsed_ns);
     PrintUsage(out, "rx", rx, rx_ns);
+    if (opt.fill) out << " payload_mode=sequence validation=full";
     std::cout << out.str() << std::endl;
 }
 
@@ -297,7 +298,8 @@ int main(int argc, char** argv) {
 #ifdef CMW_BENCHMARK_ROS2
         "cmw_benchmark_ros2 ros2 "
 #else
-        "cmw_benchmark_transport shm|rtps "
+        "cmw_benchmark_transport shm|shm_zero_copy|rtps "
+        "[--fill (SHM sequence pattern and full validation, automatic for shm_zero_copy)] "
 #endif
         "[--mode process|local] [--size BYTES] "
         "[--count N] [--consumers 1..8] [--rate HZ] [--slow-us US] [--drain-ms MS] "

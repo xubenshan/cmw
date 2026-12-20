@@ -139,7 +139,13 @@ if(BUILD_TESTING)
     add_test(NAME shm_slow_reader COMMAND cmw_test_shm_delivery)
     add_test(NAME shm_reader_exit COMMAND cmw_test_shm_delivery reader-exit)
     add_test(NAME shm_concurrent COMMAND cmw_test_shm_delivery concurrent)
-    set_tests_properties(shm_queue shm_slow_reader shm_reader_exit shm_concurrent PROPERTIES
+    foreach(test IN ITEMS shm_zero_copy shm_zero_copy_process)
+        add_executable(cmw_test_${test} tests/${test}_test.cpp)
+        target_link_libraries(cmw_test_${test} PRIVATE cmw)
+        add_test(NAME ${test} COMMAND cmw_test_${test})
+    endforeach()
+    set_tests_properties(shm_queue shm_slow_reader shm_reader_exit shm_concurrent
+        shm_zero_copy shm_zero_copy_process PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
         TIMEOUT 20 RUN_SERIAL TRUE)
 
@@ -181,7 +187,7 @@ if(CMW_BUILD_BENCHMARKS)
         endif()
     endif()
     if(BUILD_TESTING)
-        foreach(mode IN ITEMS shm rtps)
+        foreach(mode IN ITEMS shm shm_zero_copy rtps)
             add_test(NAME benchmark_${mode}_process
                 COMMAND cmw_benchmark_transport ${mode} --mode process
                     --size 64 --count 10 --consumers 2 --rate 100 --strict)

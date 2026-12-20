@@ -14,6 +14,7 @@
 #include <cmw/common/log.h>
 #include <cmw/transport/transmitter/shm_transmitter.h>
 #include <cmw/transport/receiver/shm_receiver.h>
+#include <cmw/transport/shm/zero_copy.h>
 
 namespace hnu    {
 namespace cmw   {
@@ -43,6 +44,11 @@ public:
                         const typename Receiver<M>::MessageListener& msg_listener,
                         const OptionalMode& mode = OptionalMode::RTPS) ->
             typename std::shared_ptr<Receiver<M>>;
+
+    // Loaned endpoints never accept a serialized Message or a private buffer.
+    std::shared_ptr<ZeroCopyTransmitter> CreateZeroCopyTransmitter(const RoleAttributes& attr);
+    std::shared_ptr<ZeroCopyReceiver> CreateZeroCopyReceiver(
+        const RoleAttributes& attr, ZeroCopyReceiver::Listener listener);
 
     //返回在构造函数中创建的participant_
     ParticipantPtr participant() const { return participant_; }

@@ -22,8 +22,11 @@ struct Options {
     uint64_t drain_ms = 1000;
     bool strict = false;
     bool synced_clocks = false;
+    bool fill = false;
 
     bool Remote() const { return !listen.empty() || !connect.empty(); }
+    bool ZeroCopy() const { return transport == "shm_zero_copy"; }
+    bool SharedMemory() const { return transport == "shm" || ZeroCopy(); }
 
     // Peers must agree on the workload before allocating any CMW endpoints.
     std::string Signature() const {
@@ -31,6 +34,7 @@ struct Options {
         out << "cmw1 " << transport << ' ' << bytes << ' ' << count << ' '
             << consumers << ' ' << rate << ' ' << slow_us << ' ' << drain_ms
             << ' ' << depth << ' ' << strict << ' ' << synced_clocks;
+        if (fill) out << " fill";
         return out.str();
     }
 };
@@ -49,21 +53,27 @@ inline uint64_t Number(const std::string& input, uint64_t min, uint64_t max) {
 
 inline Options ParseOptions(int argc, char** argv) {
     Options opt;
+    if (argc >= 2) opt.transport = argv[1];
 #ifdef CMW_BENCHMARK_ROS2
-    if (argc < 2 || std::string(argv[1]) != "ros2") {
+    if (opt.transport != "ros2") {
         throw std::invalid_argument("choose ros2");
     }
 #else
-    if (argc < 2 || (std::string(argv[1]) != "rtps" && std::string(argv[1]) != "shm")) {
-        throw std::invalid_argument("choose shm or rtps");
+    if (!opt.SharedMemory() && opt.transport != "rtps") {
+        throw std::invalid_argument("choose shm, shm_zero_copy or rtps");
     }
 #endif
-    opt.transport = argv[1];
+    opt.fill = opt.ZeroCopy();
     bool mode_set = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--strict") {
             opt.strict = true;
+            continue;
+        }
+        if (arg == "--fill") {
+            if (!opt.SharedMemory()) throw std::invalid_argument("--fill requires SHM");
+            opt.fill = true;
             continue;
         }
         if (arg == "--synced-clocks") {
@@ -85,7 +95,7 @@ inline Options ParseOptions(int argc, char** argv) {
             opt.consumers = Number(value, 1, 8);
         } else if (arg == "--rate") {
             opt.rate = Number(value, 0, 1000000);
-        } else if (arg == "--depth" && opt.transport != "shm") {
+        } else if (arg == "--depth" && !opt.SharedMemory()) {
             opt.depth = Number(value, 1, 64);
         } else if (arg == "--slow-us") {
             opt.slow_us = Number(value, 0, 1000000);
@@ -103,7 +113,7 @@ inline Options ParseOptions(int argc, char** argv) {
         throw std::invalid_argument("limit count times consumers to 16000000");
     }
     if (opt.Remote()) {
-        if (mode_set || opt.transport == "shm" || (!opt.listen.empty() && !opt.connect.empty())) {
+        if (mode_set || opt.SharedMemory() || (!opt.listen.empty() && !opt.connect.empty())) {
             throw std::invalid_argument("use one remote role with DDS and no --mode");
         }
         opt.mode = "remote";

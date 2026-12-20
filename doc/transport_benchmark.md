@@ -30,13 +30,14 @@ export CMW_PATH=$PWD
 | `--slow-us` | 0 | 给第一个消费者的每次正式回调增加处理时间，单位微秒。其他消费者也可能因共享分发线程而排队 |
 | `--drain-ms` | 1000 | 发送完成后允许在途消息继续到达的时间。超过窗口的消息记为未交付 |
 | `--depth` | 2 | 仅限 DDS，可靠、易失、KEEP_LAST 的历史深度，可选 1 到 64 |
+| `--fill` | 零拷贝开启，普通 SHM 关闭 | 两条 SHM 路径可用。逐帧生成随序号变化的字节图案，接收端逐字节校验 |
 | `--strict` | 关闭 | 出现丢失、重复或乱序时也返回非零状态。CTest 正常投递用例采用该模式 |
 
 默认模式允许带有丢失或重复的负载测试正常输出统计。无法创建端点、连接失败、消息无效、没有任何有效交付等会返回非零状态。整条命令需要硬性时间上限时可用 Linux 的 `timeout`，批量脚本已对每个实验的进程组设置超时。
 
 ## 指标解释
 
-末尾以 `transport_shm`、`transport_rtps` 或 `transport_ros2` 开头的一行给出测量结果。CSV 中的 `run_status` 反映实验进程是否正常执行，`delivery_status` 反映消息交付质量。检查两列可区分程序故障和过载缺帧。
+末尾以 `transport_shm`、`transport_shm_zero_copy`、`transport_rtps` 或 `transport_ros2` 开头的一行给出测量结果。CSV 中的 `run_status` 反映实验进程是否正常执行，`delivery_status` 反映消息交付质量。检查两列可区分程序故障和过载缺帧。
 
 | 字段 | 计算方法 |
 |---|---|
@@ -45,7 +46,7 @@ export CMW_PATH=$PWD
 | `lost`、`loss_pct` | 应投递数减去有效投递数，百分比以应投递数为分母 |
 | `duplicates`、`duplicate_pct` | 同一消费者再次收到同一序号的次数，百分比以全部合法到达次数为分母 |
 | `out_of_order`、`out_of_order_pct` | 首次到达但序号小于该消费者此前最高序号的次数，百分比以有效投递数为分母 |
-| `invalid` | 超范围序号、错误长度或载荷首尾标记异常。计量路径不对整个载荷做校验和，跨进程功能测试另行核对完整内容 |
+| `invalid` | 超范围序号、错误长度或载荷标记异常。普通模式检查首尾，`validation=full` 时逐字节检查整个业务载荷 |
 | `throughput_msg_per_s` | 有效投递数除以观测秒数。多消费者时是汇总投递速率。计时截止于发送结束与最后一次有效投递中较晚者，排除等待丢失消息的空闲尾段 |
 | `p50_ns`、`p95_ns`、`p99_ns`、`p999_ns`、`max_ns` | 从发布调用前到接收回调完成指定处理延迟的纳秒数。每次有效投递仅计一次，分位数取升序第 ceil(p × N) 项，P99.9 对小样本常等于最大值 |
 | `tx_*`、`rx_*` | 基于 Linux getrusage 的进程 CPU 微秒、CPU 百分比、峰值 RSS（KiB）、主动和被动上下文切换次数。峰值 RSS 是进程生命周期高水位 |
@@ -109,6 +110,32 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' \
 `transport_rtps_large_burst` 在探测完成后连续发送 20 条交替为 1 MiB 和 4 MiB 的消息。发送端发完整个批次后才读取应用层回执，接收端按序号逐字节比对载荷。`transport_rtps_backpressure` 使用深度 1，故意暂停第一个接收回调，验证写入超时、解除阻塞后的顺序和恢复能力。
 
 最后一条命令让首个消费者每次处理额外耗时 20 ms，而目标发布间隔为 10 ms。两名消费者共应收到 50 次有效投递。即使全部交付，实际发送频率也可能低于目标值。评估时请同时查看 `received`、`lost`、`tx_window_ns` 和 `throughput_msg_per_s`。
+
+## 普通 SHM 与零拷贝对比
+
+普通 `shm` 默认复用固定字符串并检查首尾字节。比较时给它加上 `--fill`，使两边执行相同的业务工作。零拷贝模式 `shm_zero_copy` 自动启用这项设置。
+
+```bash
+export CMW_PATH="$PWD"
+for path in shm shm_zero_copy; do
+  ./build/cmw_benchmark_transport "$path" --mode process --fill --strict \
+    --size 4194304 --count 240 --consumers 1 --rate 0
+done
+
+# 快速检查两条 SHM 路径，或加 --full 执行完整矩阵。
+python3 benchmark/run_transport_matrix.py --shm-compare --strict -o build/shm-smoke.csv
+
+# 10 种工作负载，每种路径各运行 5 次。输出原始 CSV 和同名 -summary.csv。
+python3 benchmark/compare_shm.py --repeat 5 -o build/shm-pairs.csv
+```
+
+[对比脚本](../benchmark/compare_shm.py)在相邻两轮中颠倒先后顺序。每组启动独立进程进行预热和测量。单消费者跨进程连续发送覆盖 64 B、1 KiB、64 KiB、1 MiB 和 4 MiB。另测 4 MiB 双消费者、1 和 4 MiB 的 100 Hz 发布、同进程 4 MiB 以及每次回调额外等待 100 µs 的 1 KiB 消息。
+
+两边都在借用或填充前取时间戳，逐帧写满 `--size` 个业务字节，并在回调中核对每个字节。普通 SHM 将图案写入可复用的本地字符串，再走原序列化通道。零拷贝将图案直接写入借用区。两边都携带额外的 8 字节序号和 8 字节时间戳，普通路径另有编码开销。零拷贝只复制这些小字段及传输元数据。两边均在校验及模拟处理后记录延迟，包含背压和排队。
+
+汇总表每项分别取各轮中位数。`speedup` 是零拷贝与普通路径的有效投递速率之比，`cpu_saved_pct` 比较每次有效投递的收发端 CPU 时间，负值表示零拷贝开销更大。多消费者统计的是汇总投递次数。固定频率时优先比较尾延迟和 CPU 开销。不限速时同时观察吞吐和排队。不同平台的内存带宽、调度、消息尺寸和处理耗时会影响结果。
+
+[跨进程测试](../tests/shm_zero_copy_process_test.cpp)通过 Linux `/proc/self/maps` 比对两端载荷所在 System V 内存段的 ID 和相对偏移，并逐帧检查完整图像。该检查独立于基准程序，不计入性能数据。
 
 ## 共享内存高负载测试
 
