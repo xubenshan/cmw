@@ -1,6 +1,7 @@
 #ifndef CMW_COMMON_MACROS_H_
 #define CMW_COMMON_MACROS_H_
 
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -38,13 +39,15 @@ typename std::enable_if<!HasShutdown<T>::value>::type CallShutdown(T *instance){
 #define DECLARE_SINGLETON(classname)                                      \
  public:                                                                  \
   static classname *Instance(bool create_if_needed = true) {              \
-    static classname *instance = nullptr;                                 \
-    if (!instance && create_if_needed) {                                  \
+    static std::atomic<classname*> instance{nullptr};                     \
+    if (create_if_needed && !instance.load(std::memory_order_acquire)) {  \
       static std::once_flag flag;                                         \
-      std::call_once(flag,                                                \
-                     [&] { instance = new (std::nothrow) classname(); }); \
+      std::call_once(flag, [] {                                           \
+        instance.store(new (std::nothrow) classname(),                    \
+                       std::memory_order_release);                        \
+      });                                                                 \
     }                                                                     \
-    return instance;                                                      \
+    return instance.load(std::memory_order_acquire);                      \
   }                                                                       \
                                                                           \
   static void CleanUp() {                                                 \

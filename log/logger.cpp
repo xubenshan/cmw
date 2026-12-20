@@ -1,160 +1,104 @@
 #include <cmw/log/logger.h>
 #include <cmw/log/logstream.h>
-#include <time.h>
-#include <stdarg.h>
-#include <string.h>
-#include <errno.h>
-#include <stdexcept>
 
-namespace hnu    {
-namespace cmw   {
+#include <cstdarg>
+#include <cstdio>
+#include <stdexcept>
+#include <unistd.h>
+
+namespace hnu {
+namespace cmw {
 namespace logger {
 
+const char* Logger::s_level[LOG_COUNT] = {"DEBUG", "INFO", "WARN", "ERROR", "FATAL"};
 
-const char* Logger::s_level[LOG_COUNT] =
-{
-    "DEBUG",
-    "INFO",
-    "WARN",
-    "ERROR",
-    "FATAL"
-};
+Logger::Logger() = default;
+Logger::~Logger() { close(); }
 
-
-Logger::Logger() : m_max(0), m_len(0), m_level(LOG_DEBUG), m_console(true)
-{
-}
-
-Logger::~Logger()
-{
-    close();
-}
-
-
-
-void Logger::open(const string &filename)
-{
+void Logger::open(const std::string& filename) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::ofstream next(filename, std::ios::app | std::ios::ate);
+    if (!next) throw std::logic_error("open log file failed: " + filename);
     m_filename = filename;
-    m_fout.open(filename ,std::ios::app); //以追加模式打开一个文件,open函数不会创建文件夹
-    if (m_fout.fail())
-    {
-        throw std::logic_error("open log file failed: " + filename);
-    }
-    m_fout.seekp(0, std::ios::end); //移动文件写指针到文件的末尾
-    m_len = m_fout.tellp();     //返回当前写指针在文件中的位置，即从文件开始到写指针当前位置的字节数
+    m_fout.swap(next);
+    m_len = m_fout.tellp();
 }
 
-void Logger::close()
-{
-    m_fout.close();
+void Logger::close() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (m_fout.is_open()) m_fout.close();
 }
 
-void Logger::log(Level level, const char* file, int line, const char* format, ...)
-{
-    if (m_level > level)
-    {
-        return;
-    }
+void Logger::log(Level level, const char* file, int line, const char* format, ...) {
+    if (level < LOG_DEBUG || level >= LOG_COUNT || level < m_level.load()) return;
 
-    if (m_fout.fail())
-    {
-        return;
-    }
+    // Formatting uses only per-call storage. Serialize complete records, not fragments.
+    const std::time_t ticks = std::time(nullptr);
+    std::tm now{};
+    char timestamp[32]{};
+    if (!localtime_r(&ticks, &now) ||
+        !std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &now)) return;
 
-    ostringstream oss;
-    time_t ticks = time(NULL);
-    struct tm* ptm = localtime(&ticks);
-    char timestamp[32];
-    memset(timestamp, 0, sizeof(timestamp));
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", ptm);
+    va_list args;
+    va_start(args, format);
+    const int len = std::vsnprintf(nullptr, 0, format, args);
+    va_end(args);
+    if (len < 0) return;
+    std::string content(static_cast<size_t>(len) + 1, '\0');
+    va_start(args, format);
+    std::vsnprintf(&content[0], content.size(), format, args);
+    va_end(args);
+    content.resize(len);
+    std::ostringstream stream;
+    stream << timestamp << ' ' << s_level[level] << ' ' << file << ':' << line
+           << ' ' << content << '\n';
+    const auto record = stream.str();
 
-    int len = 0;
-    //计算格式化所需缓冲区大小
-    const char * fmt = "%s %s %s:%d ";
-    len = snprintf(NULL, 0, fmt, timestamp, s_level[level], file, line);
-    if (len > 0)
-    {
-        char * buffer = new char[len + 1];
-        //格式化字符串
-        snprintf(buffer, len + 1, fmt, timestamp, s_level[level], file, line);
-        buffer[len] = 0;
-        oss << buffer;
-        delete [] buffer;
-        m_len += len;
-    }
-
-
-    va_list arg_ptr;
-    va_start(arg_ptr, format);
-    //计算可变参数的长度
-    len = vsnprintf(NULL, 0, format, arg_ptr);
-    va_end(arg_ptr);
-    if (len > 0)
-    {
-        char * content = new char[len + 1];
-        va_start(arg_ptr, format);
-        //格式化可变参数
-        vsnprintf(content, len + 1, format, arg_ptr);
-        va_end(arg_ptr);
-        content[len] = 0;
-        oss << content;
-        delete [] content;
-        m_len += len;
-    }
-
-    oss << "\n";
-    const string & str = oss.str();
-    if (m_console)
-    {
-        std::cout << str << std::endl;
-    }
-    m_fout << str;
-    //确保数据立即写入到文件中，而不是保存在缓存中
-    m_fout.flush();
-
-    if (m_max > 0 && m_len >= m_max)
-    {
-        rotate();
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (m_console) std::cout << record << std::flush;
+    if (!m_fout.is_open()) return;
+    m_fout << record << std::flush;
+    if (!m_fout) return;
+    m_len += record.size();
+    if (m_max > 0 && m_len >= m_max) RotateLocked(now);
 }
 
-//限制文件大小
-void Logger::max(int bytes)
-{
+void Logger::max(int bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
     m_max = bytes;
 }
 
-void Logger::level(int level)
-{
-    m_level = level;
+void Logger::level(int level) { m_level.store(level); }
+
+void Logger::console(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    m_console = enabled;
 }
 
-void Logger::console(bool console)
-{
-    m_console = console;
-}
-
-//如果超出文件大小则新创建一个文件
-void Logger::rotate()
-{
-    close();
-    time_t ticks = time(NULL);
-    struct tm* ptm = localtime(&ticks);
-    char timestamp[32];
-    memset(timestamp, 0, sizeof(timestamp));
-    strftime(timestamp, sizeof(timestamp), ".%Y-%m-%d_%H-%M-%S", ptm);
-    string filename = m_filename + timestamp;
-    if (rename(m_filename.c_str(), filename.c_str()) != 0)
-    {
-        throw std::logic_error("rename log file failed: " + string(strerror(errno)));
+void Logger::RotateLocked(const std::tm& now) {
+    char suffix[32]{};
+    if (!std::strftime(suffix, sizeof(suffix), ".%Y-%m-%d_%H-%M-%S", &now)) return;
+    const std::string base = m_filename + suffix;
+    std::string archive = base;
+    // A busy process can fill several files within one second.
+    for (unsigned i = 1; ::access(archive.c_str(), F_OK) == 0; ++i) {
+        archive = base + "." + std::to_string(i);
     }
-    open(m_filename);
+    // Keep the open stream usable even if the directory cannot be written.
+    if (std::rename(m_filename.c_str(), archive.c_str()) != 0) return;
+    std::ofstream next(m_filename, std::ios::app);
+    if (!next) {
+        std::rename(archive.c_str(), m_filename.c_str());
+        return;
+    }
+    m_fout.swap(next);
+    m_len = 0;
 }
 
-LogStream Logger::logStream(Level level,const char* file, int line){
+LogStream Logger::logStream(Level level, const char* file, int line) {
     return LogStream(level, file, line);
 }
 
-}
-}
-}
+}  // namespace logger
+}  // namespace cmw
+}  // namespace hnu

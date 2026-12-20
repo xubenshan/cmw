@@ -118,7 +118,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 59 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，使用 `ctest --test-dir build -N` 查看当前构建注册的全部用例。
 
 ## 避障仿真
 
@@ -491,6 +491,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 
 | 测试范围 | 主要检查内容 |
 | --- | --- |
+| 日志 | [并发写入与轮转](tests/logger_test.cpp)检查多线程写入、级别过滤和同秒多次轮转后的记录完整性 |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
 | 异步任务 | [任务队列回归](tests/async_queue_test.cpp)覆盖容量 1000 和 4、并发提交、超时、关闭取消、首次提交与关闭竞争、用户异常和统计核对 |
 | Classic 调度 | [调度器回归](tests/classic_scheduler_test.cpp)覆盖通知与挂起交错、并发唤醒、分组隔离、优先级、定时器、同名任务重建和关闭。[线程配置测试](tests/scheduler_affinity_test.cpp)读回实际绑定、调度策略和优先级 |
@@ -504,7 +505,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 订阅队列 | [三种模式的四种队列策略](tests/node_queue_test.cpp)、精确丢弃统计、超时、退出唤醒和零拷贝借用归还。[同话题多订阅测试](tests/node_fanout_test.cpp)检查快慢订阅隔离、动态切换和等待队列溢出 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端、三种传输模式的 Node 端到端交付 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 46 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量 Classic 调度开销
 
