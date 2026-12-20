@@ -27,14 +27,13 @@ constexpr size_t REGISTERS_SIZE = 56;
 // 协程的执行体
 typedef void (*func)(void*);
 
+// Both ABIs require a 16-byte aligned stack top before entering a coroutine.
+// Align every stack, including consecutive slots in the context pool.
+static_assert(STACK_SIZE % 16 == 0, "Coroutine stack size must preserve alignment");
 struct RoutineContext {
-  char stack[STACK_SIZE];
+  alignas(16) char stack[STACK_SIZE];
   char* sp = nullptr;
-#if defined __aarch64__
-} __attribute__((aligned(16)));
-#else
 };
-#endif
 
 // 构建协程上下文
 void MakeContext(const func& f1, const void* arg, RoutineContext* ctx);

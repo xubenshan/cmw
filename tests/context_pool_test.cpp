@@ -2,6 +2,7 @@
 #include <cmw/croutine/croutine_context.h>
 
 #include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -14,6 +15,14 @@ int main() {
     auto pool = std::make_shared<Pool>(2);
     auto a = pool->GetObject(), b = pool->GetObject();
     if (!a || !b || a == b || pool->GetObject()) return 2;
+    // Checking only the first slot would miss an 8-byte offset in the stride.
+    for (auto* context : {a.get(), b.get()}) {
+        const auto* top = context->stack + sizeof(context->stack);
+        if (reinterpret_cast<std::uintptr_t>(top) % 16 != 0) {
+            std::cerr << "Misaligned coroutine stack in context pool\n";
+            return 9;
+        }
+    }
     const auto first = a.get(), second = b.get();
     a.reset();
     b.reset();
