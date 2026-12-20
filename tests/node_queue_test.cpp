@@ -46,6 +46,8 @@ struct Gate {
         }
         seen.push_back(sequence);
         if (sequence == 1) {
+            // The writer will not publish the next frame until we resume.
+            Yield();
             entered = true;
             // Hold the callback, not the queue mutex. Bound even the failure path.
             if (!Wait([&] { return release.load(); }, 8s)) failed = true;

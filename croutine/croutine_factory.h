@@ -45,6 +45,9 @@ RoutineFactory CreateSingleRoutineFactory(
             for(;;){
                 CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
                 if(dv->TryFetch(msg)){
+                    // DATA_WAIT only covers the empty-queue check. Yield()
+                    // inside user code must resume without another message.
+                    CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
                     f(msg);
                     // A stopped coroutine never unwinds its suspended stack.
                     // Release the delivered message before yielding.
@@ -77,6 +80,7 @@ RoutineFactory CreateRoutineFactory(
       for (;;) {
         CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
         if (dv->TryFetch(msg0, msg1)) {
+          CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
           f(msg0, msg1);
           msg0.reset();
           msg1.reset();
@@ -104,6 +108,7 @@ RoutineFactory CreateRoutineFactory(
         for (;;) {
             CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
             if (dv->TryFetch(msg0, msg1, msg2)) {
+                CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
                 f(msg0, msg1, msg2);
                 msg0.reset();
                 msg1.reset();
@@ -132,6 +137,7 @@ RoutineFactory CreateRoutineFactory(
         for (;;) {
             CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
             if (dv->TryFetch(msg0, msg1, msg2, msg3)) {
+            CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
             f(msg0, msg1, msg2, msg3);
             msg0.reset();
             msg1.reset();

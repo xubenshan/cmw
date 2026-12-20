@@ -98,6 +98,12 @@ if(BUILD_TESTING)
     set_tests_properties(classic_resume PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/classic" TIMEOUT 20 RUN_SERIAL TRUE)
 
+    add_executable(cmw_test_subscriber_yield tests/subscriber_yield_test.cpp)
+    target_link_libraries(cmw_test_subscriber_yield PRIVATE cmw)
+    add_test(NAME subscriber_yield COMMAND cmw_test_subscriber_yield)
+    set_tests_properties(subscriber_yield PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 10 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_serialize tests/data_stream_test.cpp)
     target_link_libraries(cmw_test_serialize PRIVATE cmw)
     add_test(NAME data_stream_regression COMMAND cmw_test_serialize)
