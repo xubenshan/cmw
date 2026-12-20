@@ -155,6 +155,11 @@ if(BUILD_TESTING)
     add_test(NAME node_delivery COMMAND cmw_test_node)
     add_test(NAME node_shm_delivery COMMAND cmw_test_node shm)
 
+    add_executable(cmw_test_registration tests/global_data_registration_test.cpp)
+    target_link_libraries(cmw_test_registration PRIVATE cmw)
+    add_test(NAME global_data_registration COMMAND cmw_test_registration)
+    set_tests_properties(global_data_registration PROPERTIES TIMEOUT 15)
+
     add_executable(cmw_test_node_config tests/node_config_test.cpp)
     target_link_libraries(cmw_test_node_config PRIVATE cmw)
     add_test(NAME node_config COMMAND cmw_test_node_config)

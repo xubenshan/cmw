@@ -141,90 +141,54 @@ bool GlobalData::InitConfig() {
 
 const CmwConfig& GlobalData::Config() const { return config_; }
 
-//注册Channel
-uint64_t GlobalData::RegisterChannel(const std::string& channel) {
-  // Remote discovery and local endpoint creation can register the same channel
-  // concurrently. Insert each name once so readers never see a replaced string.
-  static std::mutex registration_mutex;
-  std::lock_guard<std::mutex> guard(registration_mutex);
+namespace {
 
-  //拿到channel的哈希值
-  auto id = Hash(channel);
-  //如果channel_id_map_能找到此id，
-  while (channel_id_map_.Has(id)) {
-    std::string* name = nullptr;
-    channel_id_map_.Get(id, &name);
-    if (channel == *name) {
-      return id;
+// Each registry owns its writer lock. Resolve collisions and publish the first
+// mapping in one critical section. Names stay immutable for concurrent readers.
+template <typename Registry>
+uint64_t RegisterName(Registry& registry, std::mutex& mutex,
+                      const std::string& name, const char* kind) {
+    uint64_t id = Hash(name);
+    std::lock_guard<std::mutex> lock(mutex);
+    std::string* registered = nullptr;
+    while (registry.Get(id, &registered)) {
+        if (*registered == name) return id;
+        AWARN << kind << " name hash collision: " << name << " <=> " << *registered;
+        ++id;
     }
-    //说明有其他channel和当前的哈希值相等，出现了碰撞，将id++
-    ++id;
-    AWARN << "Channel name hash collision: " << channel << " <=> " << *name;
-  }
-
-  
-  channel_id_map_.Set(id, channel);
-  return id;
-}
-
-
-//注册Node
-uint64_t GlobalData::RegisterNode(const std::string& node_name){
-
-    //拿到node_name的哈希值
-    auto id  = Hash(node_name);
-    //检查hashmap中是否含有id
-    while (node_id_map_.Has(id))
-    {
-       //如果id存在
-       std::string* name = nullptr;
-       node_id_map_.Get(id, &name);
-       if(node_name == *name){
-        break;
-       }
-       //说明有其他node_name和当前的哈希值相等，出现了哈希碰撞，将id++
-       ++id;
-       AWARN << " Node name hash collision: " << node_name << " <=> " << *name;
-    }
-    //确保node_name是一个唯一的id
-    node_id_map_.Set(id , node_name);
+    registry.Set(id, name);
     return id;
 }
 
-std::string  GlobalData::GetChannelById(uint64_t id)
-{
-    std::string* channel = nullptr;
-    if(channel_id_map_.Get(id, &channel))
-    {
-        return *channel;
-    }
-    return kEmptyString;
+}  // namespace
+
+uint64_t GlobalData::RegisterChannel(const std::string& channel) {
+    static std::mutex mutex;
+    return RegisterName(channel_id_map_, mutex, channel, "Channel");
+}
+
+uint64_t GlobalData::RegisterNode(const std::string& node_name) {
+    static std::mutex mutex;
+    return RegisterName(node_id_map_, mutex, node_name, "Node");
 }
 
 uint64_t GlobalData::RegisterTaskName(const std::string& task_name) {
-    auto id = Hash(task_name);
-    while (task_id_map_.Has(id))
-    {
-        std::string* name = nullptr;
-        task_id_map_.Get(id, &name);
-        if(task_name == *name){
-            break;
-        }
-        ++id;
-        AWARN << "Task name hash collision: " << task_name << " <=> " << *name;
-    }
-
-    task_id_map_.Set(id, task_name);
-    return id;
+    static std::mutex mutex;
+    return RegisterName(task_id_map_, mutex, task_name, "Task");
 }
 
-std::string GlobalData::GetTaskNameById(uint64_t id){
-    std::string* task_name = nullptr;
-    if(task_id_map_.Get(id, &task_name)){
-        return *task_name;
-    }
-    return kEmptyString;
+std::string GlobalData::GetChannelById(uint64_t id) {
+    std::string name;
+    channel_id_map_.Get(id, &name);
+    return name;
 }
+
+std::string GlobalData::GetTaskNameById(uint64_t id) {
+    std::string name;
+    task_id_map_.Get(id, &name);
+    return name;
 }
-}
-}
+
+}  // namespace common
+}  // namespace cmw
+}  // namespace hnu
