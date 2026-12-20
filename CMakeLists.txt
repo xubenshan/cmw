@@ -89,6 +89,16 @@ if(BUILD_TESTING)
     target_link_libraries(cmw_test_croutine PRIVATE cmw)
     add_test(NAME croutine_regression COMMAND cmw_test_croutine)
 
+    add_executable(cmw_test_classic tests/classic_scheduler_test.cpp)
+    target_link_libraries(cmw_test_classic PRIVATE cmw)
+    add_test(NAME classic_scheduler COMMAND cmw_test_classic)
+    add_test(NAME classic_idle_shutdown COMMAND cmw_test_classic --idle)
+    add_test(NAME classic_groups COMMAND cmw_test_classic --groups)
+    set_tests_properties(classic_groups PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/classic" TIMEOUT 20 RUN_SERIAL TRUE)
+    set_tests_properties(classic_scheduler classic_idle_shutdown PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 20 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_transport_process tests/transport_process_test.cpp)
     target_link_libraries(cmw_test_transport_process PRIVATE cmw)
     foreach(mode IN ITEMS shm rtps)
@@ -203,6 +213,14 @@ if(CMW_BUILD_BENCHMARKS)
 
     add_executable(cmw_benchmark_shm_mixed benchmark/shm_mixed_benchmark.cpp)
     target_link_libraries(cmw_benchmark_shm_mixed PRIVATE cmw)
+
+    add_executable(cmw_benchmark_classic benchmark/classic_benchmark.cpp)
+    target_link_libraries(cmw_benchmark_classic PRIVATE cmw)
+    if(BUILD_TESTING)
+        add_test(NAME benchmark_classic COMMAND cmw_benchmark_classic --duration-ms 150 --timer-us 500)
+        set_tests_properties(benchmark_classic PROPERTIES
+            ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 10 RUN_SERIAL TRUE LABELS "benchmark")
+    endif()
 
     add_executable(cmw_benchmark_node benchmark/node_benchmark.cpp)
     target_link_libraries(cmw_benchmark_node PRIVATE cmw)

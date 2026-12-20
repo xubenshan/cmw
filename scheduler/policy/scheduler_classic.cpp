@@ -17,8 +17,6 @@ using hnu::cmw::config::GetCmwConfFromFile;
 using hnu::cmw::common::GlobalData;
 using hnu::cmw::common::PathExists;
 using hnu::cmw::common::WorkRoot;
-using hnu::cmw::croutine::RoutineState;
-
 
 SchedulerClassic::SchedulerClassic(){
 
@@ -50,57 +48,26 @@ SchedulerClassic::SchedulerClassic(){
                 AINFO << "cr_confs_[" << task.name <<"]";
             }
         }
-    } else {
-        // if do not set default_proc_num in scheduler conf
-        // give a default value
-        uint32_t proc_num = 2;
-        auto& global_conf = GlobalData::Instance()->Config();
-        if(global_conf.scheduler_conf.default_proc_num){
-            proc_num = global_conf.scheduler_conf.default_proc_num;
-        }
-
-        task_pool_size_ = proc_num;
-
-        classic_conf_.groups.emplace_back();
-
-        auto& sched_group = classic_conf_.groups.back();
-
-        sched_group.name = DEFAULT_GROUP_NAME;
-        sched_group.processor_num = proc_num;
     }
 
+    if (classic_conf_.groups.empty()) {
+        classic_conf_.groups.emplace_back();
+        classic_conf_.groups.back().name = DEFAULT_GROUP_NAME;
+    }
+    const auto configured = GlobalData::Instance()->Config().scheduler_conf.default_proc_num;
+    for (auto& group : classic_conf_.groups) {
+        if (!group.processor_num) group.processor_num = configured ? configured : 2;
+    }
     CreateProcessor();
 }
-/**
-scheduler_conf {
-  policy: "classic"
-  classic_conf {
-    groups: [
-      {
-        name: "control"
-        processor_num: 8
-        affinity: "range"
-        cpuset: "8-15"
-        processor_policy: "SCHED_OTHER"
-        processor_prio: 0
-        tasks: [
-          {
-            name: "control_/apollo/planning"
-            prio: 10
-          },
-          {
-            name: "canbus_/apollo/control"
-            prio: 11
-          }
-        ]
-      }
-    ]
-  }
-}
- */
+
 void SchedulerClassic::CreateProcessor(){
     for(auto& group : classic_conf_.groups){
-        auto& group_name = group.name;
+        auto& ctx = groups_[group.name];
+        if (!ctx) {
+            ctx = std::make_shared<ClassicContext>();
+            pctxs_.emplace_back(ctx);
+        }
 
         auto proc_num = group.processor_num;
         if(task_pool_size_ == 0){
@@ -116,9 +83,6 @@ void SchedulerClassic::CreateProcessor(){
         ParseCpuset(group.cpuset, &cpuset);
         // 根据proc_num数量创建Processor
         for(uint32_t i=0; i<proc_num; i++){
-            auto ctx = std::make_shared<ClassicContext>(group_name);
-            pctxs_.emplace_back(ctx);
-
             auto proc = std::make_shared<Processor>();
             proc->BindContext(ctx);
 
@@ -138,8 +102,8 @@ bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr){
     const auto& group = task == cr_confs_.end()
                             ? classic_conf_.groups.front().name
                             : task->second.group_name;
-    const auto locks = ClassicContext::rq_locks_.find(group);
-    if (locks == ClassicContext::rq_locks_.end()) {
+    const auto context = groups_.find(group);
+    if (context == groups_.end()) {
         AERROR << "No processor for scheduler group " << group;
         return false;
     }
@@ -156,36 +120,38 @@ bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr){
         if (stop_.load() || id_cr_.find(cr->id()) != id_cr_.end()) {
             return false;
         }
+        // Reserve the coroutine for this group until it has been detached.
+        // Its phase under the group lock serializes individual resumes.
+        if (cr->stopped() || cr->state() == croutine::RoutineState::FINISHED ||
+            !cr->Acquire()) {
+            return false;
+        }
         cr->set_group_name(group);
         cr->set_priority(priority);
-        WriteLockGuard<AtomicRWLock> queue(locks->second.at(priority));
+        std::weak_ptr<ClassicContext> weak_group = context->second;
+        std::weak_ptr<CRoutine> weak_cr = cr;
+        cr->SetWakeCallback([weak_group, weak_cr] {
+            auto ctx = weak_group.lock();
+            auto routine = weak_cr.lock();
+            if (ctx && routine) ctx->Notify(routine, true);
+        });
         id_cr_.emplace(cr->id(), cr);
-        ClassicContext::cr_group_.at(group).at(priority).emplace_back(cr);
+        context->second->Add(cr);
     }
-    // 唤醒协程所属的group内的processor执行任务
-    ClassicContext::Notify(group);
     return true;
 }
 
 bool SchedulerClassic::NotifyProcessor(uint64_t crid) {
-    if(cyber_likely(stop_)){
-        return true;
-    }
+    if (stop_.load()) return true;
+    ReadLockGuard<AtomicRWLock> lock(id_cr_lock_);
+    const auto it = id_cr_.find(crid);
+    if (it == id_cr_.end()) return false;
+    NotifyRoutine(it->second);
+    return true;
+}
 
-    {
-        ReadLockGuard<AtomicRWLock> lk(id_cr_lock_);
-        if(id_cr_.find(crid) != id_cr_.end()){
-            auto cr = id_cr_[crid];
-            if(cr->state() == RoutineState::DATA_WAIT || 
-               cr->state() == RoutineState::IO_WAIT ){
-               cr->SetUpdateFlag();
-            }
-
-            ClassicContext::Notify(cr->group_name());
-            return true;
-        }
-    }
-    return false;
+void SchedulerClassic::NotifyRoutine(const std::shared_ptr<CRoutine>& cr) {
+    groups_.at(cr->group_name())->Notify(cr);
 }
 
 bool SchedulerClassic::RemoveTask(const std::string& name) {
@@ -206,7 +172,7 @@ bool SchedulerClassic::RemoveCRoutine(uint64_t crid){
     // Reserve the name while waiting so concurrent removers can also wait
     // for the in-flight callback. Only the caller that unlinked it may erase
     // the entry. Its local shared_ptr keeps destruction outside the lock.
-    if (!ClassicContext::RemoveCRoutine(cr)) {
+    if (!groups_.at(cr->group_name())->RemoveCRoutine(cr)) {
         return false;
     }
 

@@ -1,4 +1,6 @@
-# Scheduler的设计
+# Scheduler 的早期设计笔记
+
+> 本文保留早期 CyberRT 调度器的设计分析和代码片段。CMW 当前的 Classic 实现由同组工作线程共享一个上下文，按就绪队列和定时器调度。配置、唤醒流程与实测数据见 [Classic 调度器优化与实测](classic_scheduler.md)。
 
 ## 1.代码框架
 

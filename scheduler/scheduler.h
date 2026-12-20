@@ -68,6 +68,9 @@ public:
     
 protected:
     Scheduler() : stop_(false) {}
+    virtual void NotifyRoutine(const std::shared_ptr<CRoutine>& cr) {
+        NotifyProcessor(cr->id());
+    }
 
     AtomicRWLock id_cr_lock_;
     std::unordered_map<uint64_t, std::shared_ptr<CRoutine>> id_cr_;

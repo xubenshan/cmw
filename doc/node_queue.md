@@ -1,5 +1,7 @@
 # Node 订阅队列溢出策略与性能对比
 
+> 本文记录提交 `9c3b6e3` 时的队列实现，使用当时的 16 线程轮询调度器。当前默认线程数为 2，详见 [Classic 调度器优化与实测](classic_scheduler.md)。在新版单独指定 `--workers 16` 只能还原线程数。
+
 [逐轮原始记录](results/queue-runs.csv) · [分组汇总](results/queue-summary.csv) · [旧版 Node 基准](node_benchmark.md) · [复测脚本](../benchmark/compare_node.py)
 
 **要尽量收齐每一帧，请在 `SubscriberConfig` 实例上显式设置 `options.overflow_policy = OverflowPolicy::BLOCK`，并监测超时。** 新版保留默认 1 帧、非阻塞的订阅行为。系统不会自动为需要最新状态的业务增加等待。

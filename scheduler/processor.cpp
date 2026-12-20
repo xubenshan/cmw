@@ -35,9 +35,10 @@ void Processor::Run(){
                 snap_shot_->execute_start_time.store(hnu::cmw::Time::Now().ToNanosecond());
                 snap_shot_->routine_name = croutine->name();
                 croutine->Resume();
-                croutine->Release();
+                context_->OnYield(croutine);
             }else {
                 snap_shot_->execute_start_time.store(0);
+                if (context_->Stopped()) break;
                 context_->Wait();
             }
         }else{

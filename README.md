@@ -97,7 +97,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 48 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 52 项 CTest 用例。
 
 ## 避障仿真
 
@@ -228,7 +228,7 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 ```json
 {
-  "scheduler_conf": { "routine_num": 100, "default_proc_num": 16 },
+  "scheduler_conf": { "routine_num": 100, "default_proc_num": 2 },
   "transport_conf": {
     "default_mode": "RTPS",
     "channel_modes": {
@@ -362,13 +362,17 @@ std::cout << "received=" << stats.received << " dequeued=" << stats.dequeued
 
 ### 协程如何调度
 
-[全局配置](conf/cmw.pb.conf)使用 JSON 格式。`routine_num` 设为 100，用于初始化协程上下文池。`default_proc_num` 设为 16，用于没有专用调度配置时的默认工作线程组。
+[全局配置](conf/cmw.pb.conf)中的 `routine_num` 默认为 100，决定预分配的协程上下文数量。`default_proc_num` 默认为 **2 个 Classic 工作线程**。一个回调占用线程时，另一线程仍可执行其他就绪协程。单个订阅的回调始终串行。若多个回调同时阻塞，应按并发需求增加线程或给控制任务单独分组。
+
+线程数按组确定。优先使用进程配置中该组的正整数 `processor_num`，未设置或为 0 时读取全局 `default_proc_num`，两者都未设置或为 0 时使用 2。没有配置组时自动创建默认组。多个组的线程数相加才是进程的 Classic 工作线程总数，传输、发现等后台线程另计。
+
+组内维护按优先级排列的就绪队列。同一优先级按进入就绪队列的顺序调度。等待数据或 I/O 的协程收到通知后才重新排队，重复通知可以合并。`SleepFor` 使用单调时钟的到期时间。没有就绪任务和定时器时，线程阻塞等待通知，不再每毫秒扫描协程。
 
 Node 的 RTPS 任务名沿用 `节点名_话题名`。普通 SHM 和零拷贝 SHM 在末尾分别追加 `:shm`、`:shm_zero_copy`，以便在同一节点同时调度同名话题。
 
 自定义调度时，在首次创建调度器之前调用 `GlobalData::Instance()->SetProcessGroup(...)`，并在 `$CMW_PATH/conf/` 下放置同名的 `.conf` 文件。当前应选择 `classic` 策略，并配置至少一个有工作线程的任务组。调度器工厂会先在当前目录的 `conf/` 下查找策略，Classic 从 `$CMW_PATH/conf/` 读取任务组，注意避免两处存在内容不同的同名配置。
 
-[仿真配置](conf/robot_pipeline.conf)将三个任务放在同一组，分配一个使用 `SCHED_OTHER` 策略的工作线程。Classic 调度器在组内从 19 到 0 检查优先级，优先执行已就绪且数值较大的任务。
+[仿真配置](conf/robot_pipeline.conf)将三个任务放在同一组，分配一个使用 `SCHED_OTHER` 策略的工作线程。Classic 的协程优先级范围为 0 到 19，优先执行已就绪且数值较大的任务。
 
 | 任务名 | 职责 | 协程优先级 |
 | --- | --- | --- |
@@ -391,6 +395,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 测试范围 | 主要检查内容 |
 | --- | --- |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
+| Classic 调度 | [调度器回归](tests/classic_scheduler_test.cpp)覆盖通知与挂起交错、并发唤醒、分组隔离、优先级、定时器、同名任务重建和关闭 |
 | SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
 | SHM 零拷贝 | [借用生命周期](tests/shm_zero_copy_test.cpp)覆盖取消、跨回调持有、乱序归还、扩容和两种模式共存。[跨进程测试](tests/shm_zero_copy_process_test.cpp)逐帧核对共享段 ID、偏移与图像内容，检查异常退出后的恢复 |
 | SHM 回调隔离 | [阻塞与退订测试](tests/shm_dispatch_isolation_test.cpp)检查慢通道满队列时其他通道仍能交付、解除阻塞后按序恢复、退订及关闭 |
@@ -401,7 +406,17 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 订阅队列 | [三种模式的四种队列策略](tests/node_queue_test.cpp)、精确丢弃统计、超时、退出唤醒和零拷贝借用归还 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端、三种传输模式的 Node 端到端交付 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 36 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 39 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+
+### 测量 Classic 调度开销
+
+[Classic 调度器优化与实测](doc/classic_scheduler.md)对照旧版和新版各自使用 16、2 个工作线程时的开销，并给出三种通信模式的跨进程结果、原始数据和复测命令。可单独观察空闲和定时唤醒的开销。
+
+```bash
+export CMW_PATH="$PWD"
+./build/cmw_benchmark_classic --duration-ms 1500 --idle-tasks 8
+./build/cmw_benchmark_classic --duration-ms 1500 --idle-tasks 8 --timer-us 500
+```
 
 ### 测量 Node 端到端性能
 
@@ -483,5 +498,5 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' --output-o
 | 消息编码 | [DataStream](serialize/data_stream.h)、[Serializable](serialize/serializable.h) | [序列化设计](doc/serialize.md) |
 | 传输与分发 | [Transport](transport/transport.h)、[RTPS 写端](transport/rtps/serialized_writer.cpp)、[共享内存队列](transport/shm/shm_queue.cpp) | [传输层](doc/transport.md)、[Fast RTPS](doc/fastrtps.md) |
 | 数据缓存 | [DataDispatcher](data/data_dispatcher.h)、[DataVisitor](data/data_visitor.h)、[Blocker](blocker/blocker.h) | [订阅端接收与分发](node/subscriber_base.h) |
-| 任务调度 | [Classic 调度策略](scheduler/policy/scheduler_classic.cpp)、[CRoutine](croutine/croutine.cpp) | [调度器](doc/scheduler.md)、[协程](doc/croutine.md) |
+| 任务调度 | [Classic 调度策略](scheduler/policy/scheduler_classic.cpp)、[CRoutine](croutine/croutine.cpp) | [Classic 调度器](doc/classic_scheduler.md)、[协程](doc/croutine.md)、[早期设计笔记](doc/scheduler.md) |
 | 测试与基准 | [测试用例](tests/)、[传输基准](benchmark/transport_benchmark.cpp)、[批量脚本](benchmark/run_transport_matrix.py) | [指标定义和实验方法](doc/transport_benchmark.md) |

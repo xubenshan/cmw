@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 
 #include <cmw/common/log.h>
 #include <cmw/croutine/croutine_context.h>
@@ -46,7 +47,9 @@ class CRoutine{
 
         void Run();
         void Stop();
+        bool stopped() const { return force_stop_.load(); }
         void Wake();
+        void SetWakeCallback(RoutineFunc callback) { wake_ = std::move(callback); }
         void HangUp();
         void Sleep(const Duration& sleep_duration);
 
@@ -84,6 +87,7 @@ class CRoutine{
                 std::chrono::steady_clock::now();
 
         RoutineFunc func_;
+        RoutineFunc wake_;
         std::atomic<RoutineState> state_{RoutineState::READY};
 
         std::shared_ptr<RoutineContext> context_;
@@ -117,7 +121,11 @@ inline std::chrono::steady_clock::time_point CRoutine::wake_time() const {
     return wake_time_;
 }
 
-inline void CRoutine::Wake() { state_ = RoutineState::READY; }
+inline void CRoutine::Wake() {
+    // Scheduled routines need to rejoin their group's ready queue.
+    if (wake_) wake_();
+    else state_ = RoutineState::READY;
+}
 
 inline void CRoutine::HangUp() { CRoutine::Yield(RoutineState::DATA_WAIT); }
 
@@ -142,10 +150,9 @@ inline void CRoutine::set_processor_id(int processor_id) {
 
 inline RoutineState CRoutine::UpdateState() {
 
-    if(state_ == RoutineState::SLEEP && 
-        std::chrono::steady_clock::now() > wake_time_){
-            state_ = RoutineState::READY;
-            return state_;
+    if (state_ == RoutineState::SLEEP &&
+        std::chrono::steady_clock::now() >= wake_time_) {
+        state_ = RoutineState::READY;
     }
     if(!updated_.test_and_set(std::memory_order_release)){
         if(state_ == RoutineState::DATA_WAIT || state_ == RoutineState::IO_WAIT){

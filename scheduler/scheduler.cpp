@@ -44,11 +44,12 @@ bool Scheduler::CreateTask(std::function<void()>&& func,
         return false;
     }
     if(visitor != nullptr){
-        visitor->RegisterNotifyCallback([this, task_id](){
-            if(cyber_likely(stop_.load())){
-                return;
-            }
-            this->NotifyProcessor(task_id);
+        // A delayed notification belongs to this registration, even if a
+        // new subscription has since reused the same task name and id.
+        std::weak_ptr<CRoutine> target = cr;
+        visitor->RegisterNotifyCallback([this, target]() {
+            if (stop_.load()) return;
+            if (auto routine = target.lock()) NotifyRoutine(routine);
         });
     }
 

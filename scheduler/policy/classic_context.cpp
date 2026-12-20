@@ -1,116 +1,176 @@
-
-
 #include <cmw/scheduler/policy/classic_context.h>
-#include <algorithm>
-#include <chrono>
-#include <limits>
-#include <thread>
 
-namespace hnu    {
-namespace cmw   {
+#include <algorithm>
+
+namespace hnu {
+namespace cmw {
 namespace scheduler {
 
-using hnu::cmw::base::AtomicRWLock;
-using hnu::cmw::base::ReadLockGuard;
-using hnu::cmw::base::WriteLockGuard;
-using hnu::cmw::croutine::CRoutine;
-using hnu::cmw::croutine::RoutineState;
+using croutine::RoutineState;
 
-
-alignas(CACHELINE_SIZE) GRP_WQ_MUTEX ClassicContext::mtx_wq_;
-alignas(CACHELINE_SIZE) GRP_WQ_CV ClassicContext::cv_wq_;
-alignas(CACHELINE_SIZE) RQ_LOCK_GROUP ClassicContext::rq_locks_;
-alignas(CACHELINE_SIZE) CR_GROUP ClassicContext::cr_group_;
-alignas(CACHELINE_SIZE) NOTIFY_GRP ClassicContext::notify_grp_;
-
-ClassicContext::ClassicContext() { InitGroup(DEFAULT_GROUP_NAME); }
-
-ClassicContext::ClassicContext(const std::string& group_name) {
-  InitGroup(group_name);
+void ClassicContext::MakeReady(const Routine& cr) {
+    cr->set_state(RoutineState::READY);
+    phases_.at(cr.get()) = Phase::READY;
+    ready_[cr->priority()].push_back(cr);
+    ready_mask_ |= 1u << cr->priority();
 }
 
-void ClassicContext::InitGroup(const std::string& group_name){
-    multi_pri_rq_ = &cr_group_[group_name];
-    lq_ = &rq_locks_[group_name];
-    mtx_wrapper_ = &mtx_wq_[group_name];
-    cw_ = &cv_wq_[group_name];
-    notify_grp_[group_name] = 0;
-    current_grp = group_name;
-}
-
-std::shared_ptr<CRoutine> ClassicContext::NextRoutine() {
-    if(cyber_likely(stop_.load())){
-        return nullptr;
+void ClassicContext::Add(const Routine& cr) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        phases_.emplace(cr.get(), Phase::WAITING);
+        Schedule(cr);
     }
+    work_.notify_one();
+}
 
-    for(int i = MAX_PRIO - 1; i >= 0; --i){
-        ReadLockGuard<AtomicRWLock> lk(lq_->at(i));
-        for(auto& cr : multi_pri_rq_->at(i)){
-            if(!cr->Acquire()){
-                continue;
-            }
-            if(cr->UpdateState() == RoutineState::READY){
-                return cr;
-            }
-            cr->Release();
+void ClassicContext::Notify(const Routine& cr, bool interrupt_sleep) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = phases_.find(cr.get());
+        if (it == phases_.end() || stop_) return;
+        switch (it->second) {
+            case Phase::RUNNING:
+                // A producer can arrive between checking an empty queue and
+                // Yield(DATA_WAIT). Consume one latched update in OnYield.
+                cr->SetUpdateFlag();
+                if (interrupt_sleep && cr->state() == RoutineState::SLEEP) {
+                    cr->set_state(RoutineState::READY);
+                }
+                return;
+            case Phase::SLEEPING:
+                if (!interrupt_sleep) return;
+                CancelTimer(cr);
+                break;
+            case Phase::WAITING:
+                if (cr->state() == RoutineState::FINISHED) return;
+                break;
+            case Phase::READY:
+            case Phase::REMOVING:
+                return;
+        }
+        MakeReady(cr);
+    }
+    work_.notify_one();
+}
+
+void ClassicContext::CancelTimer(const Routine& cr) {
+    const auto range = timers_.equal_range(cr->wake_time());
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second == cr) {
+            timers_.erase(it);
+            break;
         }
     }
-    return nullptr;
+}
+
+void ClassicContext::ExpireTimers() {
+    if (timers_.empty()) return;
+    const auto now = Clock::now();
+    while (!timers_.empty() && timers_.begin()->first <= now) {
+        MakeReady(timers_.begin()->second);
+        timers_.erase(timers_.begin());
+    }
+}
+
+ClassicContext::Routine ClassicContext::NextRoutine() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (stop_) return nullptr;
+    ExpireTimers();
+    if (!ready_mask_) return nullptr;
+
+    const auto priority = 31u - __builtin_clz(ready_mask_);
+    auto& queue = ready_[priority];
+    auto cr = std::move(queue.front());
+    queue.pop_front();
+    if (queue.empty()) ready_mask_ &= ~(1u << priority);
+    phases_.at(cr.get()) = Phase::RUNNING;
+
+    // A long callback must not strand another ready task or an unarmed timer.
+    const bool handoff = ready_mask_ || (!timers_.empty() && timers_.begin()->first < armed_);
+    lock.unlock();
+    if (handoff) work_.notify_one();
+    return cr;
+}
+
+void ClassicContext::OnYield(const Routine& cr) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (phases_.at(cr.get()) == Phase::REMOVING) {
+        phases_.erase(cr.get());
+        cr->Release();
+        lock.unlock();
+        retired_.notify_all();
+        return;
+    }
+    // The current worker goes straight back to NextRoutine. If it takes
+    // another job, NextRoutine hands off any remaining work to a peer.
+    Schedule(cr);
+}
+
+void ClassicContext::Schedule(const Routine& cr) {
+    switch (cr->UpdateState()) {
+        case RoutineState::READY:
+            MakeReady(cr);
+            break;
+        case RoutineState::SLEEP:
+            phases_.at(cr.get()) = Phase::SLEEPING;
+            timers_.emplace(cr->wake_time(), cr);
+            break;
+        default:
+            phases_.at(cr.get()) = Phase::WAITING;
+    }
 }
 
 void ClassicContext::Wait() {
-    std::unique_lock<std::mutex> lk(mtx_wrapper_->Mutex());
-    cw_->Cv().wait_for(lk, std::chrono::microseconds(1000),
-                        [&]() { return notify_grp_[current_grp] > 0;});
-    if(notify_grp_[current_grp] > 0){
-        notify_grp_[current_grp]--;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stop_ && !ready_mask_) {
+        if (timers_.empty() || timers_.begin()->first >= armed_) {
+            work_.wait(lock);
+        } else {
+            // Only one worker needs the earliest deadline. A newly inserted
+            // earlier timer can be covered by another worker immediately.
+            const auto deadline = timers_.begin()->first;
+            armed_ = deadline;
+            work_.wait_until(lock, deadline);
+            if (armed_ == deadline) armed_ = Clock::time_point::max();
+        }
+        ExpireTimers();
     }
 }
 
-void ClassicContext::Shutdown(){
-    stop_.store(true);
-    mtx_wrapper_->Mutex().lock();
-    //将otify_grp_[current_grp] 设置为 unsigned char 的最大值 即255
-    notify_grp_[current_grp] = std::numeric_limits<unsigned char>::max();
-    mtx_wrapper_->Mutex().unlock();
-    cw_->Cv().notify_all();
+bool ClassicContext::RemoveCRoutine(const Routine& cr) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto it = phases_.find(cr.get());
+    if (it == phases_.end()) return false;
+    const bool first = it->second != Phase::REMOVING;
+    cr->Stop();
+    if (it->second == Phase::RUNNING || it->second == Phase::REMOVING) {
+        it->second = Phase::REMOVING;
+        if (CRoutine::GetCurrentRoutine() != cr.get()) {
+            retired_.wait(lock, [&] { return !phases_.count(cr.get()); });
+        }
+        return first;
+    }
+    if (it->second == Phase::READY) {
+        auto& queue = ready_[cr->priority()];
+        queue.erase(std::find(queue.begin(), queue.end(), cr));
+        if (queue.empty()) ready_mask_ &= ~(1u << cr->priority());
+    } else if (it->second == Phase::SLEEPING) {
+        CancelTimer(cr);
+    }
+    phases_.erase(it);
+    cr->Release();
+    return true;
 }
 
-void ClassicContext::Notify(const std::string& group_name){
-    (&mtx_wq_[group_name])->Mutex().lock();
-    notify_grp_[group_name]++;
-    (&mtx_wq_[group_name])->Mutex().unlock();
-    cv_wq_[group_name].Cv().notify_one();
-}
-
-bool ClassicContext::RemoveCRoutine(const std::shared_ptr<CRoutine>& cr){
-    const auto& group = cr->group_name();
-    const auto priority = cr->priority();
-    bool removed = false;
+void ClassicContext::Shutdown() {
     {
-        WriteLockGuard<AtomicRWLock> lk(rq_locks_.at(group).at(priority));
-        auto& queue = cr_group_.at(group).at(priority);
-        // A concurrent remover may already have detached this generation.
-        auto it = std::find(queue.begin(), queue.end(), cr);
-        if (it != queue.end()) {
-            cr->Stop();
-            queue.erase(it);
-            removed = true;
-        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
     }
-
-    // Processor::Run owns the active routine until Resume returns and it
-    // releases the execution flag. A callback cannot wait for its own return.
-    // Other callers must wait without holding any scheduler or queue lock.
-    if (CRoutine::GetCurrentRoutine() != cr.get()) {
-        while (!cr->Acquire()) {
-            std::this_thread::sleep_for(std::chrono::microseconds(10));
-        }
-        cr->Release();
-    }
-    return removed;
+    work_.notify_all();
 }
 
-}
-}
-}
+}  // namespace scheduler
+}  // namespace cmw
+}  // namespace hnu

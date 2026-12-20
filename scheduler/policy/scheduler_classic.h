@@ -19,6 +19,8 @@ using hnu::cmw::croutine::CRoutine;
 using hnu::cmw::config::ClassicConf;
 using hnu::cmw::config::ClassicTask;
 
+class ClassicContext;
+
 class SchedulerClassic : public Scheduler {
 
 public:
@@ -30,9 +32,11 @@ private:
     SchedulerClassic();
     void CreateProcessor();
     bool NotifyProcessor(uint64_t crid) override;
+    void NotifyRoutine(const std::shared_ptr<CRoutine>& cr) override;
     std::unordered_map<std::string, ClassicTask> cr_confs_;
 
     ClassicConf classic_conf_;
+    std::unordered_map<std::string, std::shared_ptr<ClassicContext>> groups_;
 };
 
 
