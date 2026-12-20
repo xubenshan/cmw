@@ -131,6 +131,18 @@ if(BUILD_TESTING)
     target_link_libraries(cmw_test_shm_segment PRIVATE cmw)
     add_test(NAME shm_segment COMMAND cmw_test_shm_segment)
 
+    add_executable(cmw_test_shm_queue tests/shm_queue_test.cpp)
+    target_link_libraries(cmw_test_shm_queue PRIVATE cmw)
+    add_test(NAME shm_queue COMMAND cmw_test_shm_queue)
+    add_executable(cmw_test_shm_delivery tests/shm_delivery_test.cpp)
+    target_link_libraries(cmw_test_shm_delivery PRIVATE cmw)
+    add_test(NAME shm_slow_reader COMMAND cmw_test_shm_delivery)
+    add_test(NAME shm_reader_exit COMMAND cmw_test_shm_delivery reader-exit)
+    add_test(NAME shm_concurrent COMMAND cmw_test_shm_delivery concurrent)
+    set_tests_properties(shm_queue shm_slow_reader shm_reader_exit shm_concurrent PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
+        TIMEOUT 20 RUN_SERIAL TRUE)
+
     # The simulator checks every command and stage. Its timing is diagnostic.
     add_test(NAME robot_pipeline COMMAND cmw_robot_pipeline)
 

@@ -62,6 +62,15 @@ public:
     void Disconnect(uint64_t self_id) override;
     void Disconnect(uint64_t self_id, uint64_t oppo_id) override;
 
+    bool Empty() {
+        ReadLockGuard<AtomicRWLock> lock(rw_lock_);
+        if (!signal_conns_.empty()) return false;
+        for (const auto& entry : signals_conns_) {
+            if (!entry.second.empty()) return false;
+        }
+        return true;
+    }
+
     void Run(const Message& msg, const MessageInfo& msg_info);
     void RunFromString(const std::string& str,
                      const MessageInfo& msg_info) override;
@@ -160,17 +169,16 @@ void ListenerHandler<MessageT>::Disconnect(uint64_t self_id, uint64_t oppo_id){
 template <typename MessageT>
 void ListenerHandler<MessageT>::Run(const Message& msg,
                                     const MessageInfo& msg_info) {
-    //执行回调                                 
     signal_(msg, msg_info);
-    //
-    uint64_t oppo_id = msg_info.sender_id().HashValue();    
-    ReadLockGuard<AtomicRWLock> lock(rw_lock_);   
-    if (signals_.find(oppo_id) == signals_.end()) {
-        return;
-    }  
-
-    (*signals_[oppo_id])(msg, msg_info);        
-
+    SignalPtr targeted;
+    {
+        ReadLockGuard<AtomicRWLock> lock(rw_lock_);
+        auto it = signals_.find(msg_info.sender_id().HashValue());
+        if (it == signals_.end()) return;
+        targeted = it->second;
+    }
+    // A targeted callback may unsubscribe itself.
+    (*targeted)(msg, msg_info);
 }
 
 template <typename MessageT>

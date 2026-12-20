@@ -108,7 +108,33 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' \
 
 `transport_rtps_large_burst` 在探测完成后连续发送 20 条交替为 1 MiB 和 4 MiB 的消息。发送端发完整个批次后才读取应用层回执，接收端按序号逐字节比对载荷。`transport_rtps_backpressure` 使用深度 1，故意暂停第一个接收回调，验证写入超时、解除阻塞后的顺序和恢复能力。
 
-最后一条命令让首个消费者每次处理额外耗时 20 ms，而目标发布间隔为 10 ms。两名消费者共应收到 50 次有效投递。即使全部交付，实际发送频率也可能低于目标值。评估时请同时查看 `received`、`lost`、`tx_window_ns` 和 `throughput_msg_per_s`。SHM 使用独立的共享内存块和通知机制，持续过载时仍可能发生块复用。
+最后一条命令让首个消费者每次处理额外耗时 20 ms，而目标发布间隔为 10 ms。两名消费者共应收到 50 次有效投递。即使全部交付，实际发送频率也可能低于目标值。评估时请同时查看 `received`、`lost`、`tx_window_ns` 和 `throughput_msg_per_s`。
+
+## 共享内存高负载测试
+
+旧版把通道和数据块下标放进全局通知环。写端释放写锁后，读端还没有拿到读锁，这段时间内块可以再次被选中。以 512 个小消息块为例，如果读端尚未处理第 1 条，写端就开始写第 513 条，两条通知可能先后读到同一份新内容。因此，仅统计回调次数会漏掉错误。应同时检查唯一序号数、重复数和顺序。
+
+新版让每个接收进程在通道内保留自己的读取位置。若最慢读端还有一整圈未读，发送端会等待读取进度。更大的消息需要切换内存段时，必须先排空全部旧消息。等待超时会拒绝本次写入，因此还要检查发送结果和实际发布耗时。
+
+```bash
+export CMW_PATH="$PWD"
+ctest --test-dir build -R '^shm_(queue|slow_reader|reader_exit|concurrent)$' \
+  --repeat until-fail:10 --output-on-failure
+
+# 不限制发送速率，第一名消费者在回调内额外等待指定时间。
+for mode in process local; do
+  ./build/cmw_benchmark_transport shm --mode "$mode" --size 1024 \
+    --count 2000 --rate 0 --slow-us 1000 --drain-ms 3000 --strict
+  ./build/cmw_benchmark_transport shm --mode "$mode" --size 65536 \
+    --count 1000 --consumers 2 --rate 0 --slow-us 1000 --drain-ms 3000 --strict
+  ./build/cmw_benchmark_transport shm --mode "$mode" --size 4194304 \
+    --count 120 --rate 0 --slow-us 5000 --drain-ms 3000 --strict
+done
+```
+
+`--consumers 2` 表示同一接收进程中的两个回调，每个回调分别统计序号。要检查两个独立接收进程，请运行 `shm_slow_reader`。它在两个读端收到探测消息后连续发送 1,536 条，慢读端先停顿 50 ms，后续每条额外等待 100 µs。测试逐条验证业务序号、传输序号和二进制载荷。`shm_reader_exit` 让慢读端在第一条正式消息的回调内直接退出，剩余读端仍须收到全部消息。
+
+吞吐和尾延迟会受排队、跨进程写锁和本地复制影响。比较不同版本时应使用相同的消息尺寸、回调耗时和等待窗口。严格模式下检查程序退出码以及 `received == expected`、`lost == duplicates == out_of_order == invalid == 0`。当测试预计会触发 1 秒写入超时时，请用 `shm_queue` 验证失败后原消息仍可读取，避免将写端拒绝的消息计为已发布。
 
 ## 两台机器上的 RTPS
 

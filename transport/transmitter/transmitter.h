@@ -2,6 +2,7 @@
 #define CMW_TRANSPORT_TRANSMITTER_TRANSMITTER_H_
 
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -39,35 +40,27 @@ public:
     uint64_t seq_num() const { return seq_num_; }
 
 protected:
-    //帧号
-    uint64_t seq_num_;
-    //帧附加数据
-    MessageInfo msg_info_;
+    MessageInfo NextMessageInfo() {
+        MessageInfo info(this->id_, NextSeqNum());
+        PerfEventCache::Instance()->AddTransportEvent(
+            TransPerf::TRANSMIT_BEGIN, attr_.channel_id, info.seq_num());
+        return info;
+    }
+
+    std::atomic<uint64_t> seq_num_;
 };
 
 
-/* 构造 Transmitter 需要先构造它的父类 Endpoint */
 template <typename M>
-Transmitter<M>::Transmitter(const RoleAttributes& attr) 
-        :Endpoint(attr), seq_num_(0)
-{
-    msg_info_.set_sender_id(this->id_);
-    msg_info_.set_seq_num(this->seq_num_);
-}
+Transmitter<M>::Transmitter(const RoleAttributes& attr)
+    : Endpoint(attr), seq_num_(0) {}
 
 template <typename M>
 Transmitter<M>::~Transmitter() {}
 
-
 template <typename M>
-bool Transmitter<M>::Transmit(const MessagePtr& msg){
-
-    msg_info_.set_seq_num(NextSeqNum());
-
-    PerfEventCache::Instance()->AddTransportEvent(TransPerf::TRANSMIT_BEGIN, attr_.channel_id ,msg_info_.seq_num());
-    
-    return Transmit(msg, msg_info_);
-
+bool Transmitter<M>::Transmit(const MessagePtr& msg) {
+    return Transmit(msg, NextMessageInfo());
 }
 
 template <typename M>

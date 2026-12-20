@@ -1,5 +1,7 @@
 # Cmw的Transport层设计
 
+> **版本说明**　本文保留了旧版传输层的示意图和源码讲解。当前 SHM 的交付方式见[共享内存队列](#22-共享内存队列)，测试步骤见[高负载测试](transport_benchmark.md#共享内存高负载测试)。
+
 ## 1. 通信整体机构
 
 `cmw`的`Transport`层设计比较复杂，整体通信流程如下图所示：
@@ -12,7 +14,7 @@
 
 - 在发送方通过`Transport`的`CreateTransmiter`函数可以创建两种类型的`Transmitter`：基于`FastRtps`的和基于`Shm`的，通过`Transmitter`的`Transmit`函数就可以将`Message`消息发送出去
 - `Message`为自定义的消息数据类型，通过`cmw`中提供的`serialize`序列化库就可以将自定义的数据类型序列化成一段字节数据流
-- 对于`RtpsTransmitter`，会将`Message`序列化成`string`类型的数据，然后传递给`FastRtps`的`writer`发送出去；对于`ShmTransmitter`会将`Message`存储在一个名为`WritableBlock`的内存块中，然后通过`Shm`的方式去拿到这个`ReadableBlock`共享内存块，从而获取`Message`
+- `RtpsTransmitter` 将序列化消息交给 Fast DDS 写端。`ShmTransmitter` 将序列化消息写入通道的共享内存队列，由各接收进程独立取出。
 
 **接收方**：
 
@@ -138,7 +140,21 @@
 
 去过一遍管饭提供的`example`就能明白是如何工作的了
 
-### 2.2 Shm通信
+### 2.2 共享内存队列
+
+当前 `OptionalMode::SHM` 由 [ShmTransmitter](../transport/transmitter/shm_transmitter.h)、[ShmQueue](../transport/shm/shm_queue.cpp) 和 [ShmDispatcher](../transport/dispatcher/shm_dispatcher.cpp) 实现。通道独立维护已发布消息数 `published` 和各接收进程下一次要读的位置 `next`。队列位置由所有发送端共享，与业务帧号、各发送端的 `MessageInfo::seq_num()` 相互独立。
+
+1. **注册。** 每个通道有一个小型 POSIX 共享控制区和按需创建的 System V 数据段。控制区名称包含协议版本、用户 ID、主机 IP 哈希和通道 ID。接收进程第一次订阅时将自己的 `next` 设为当前 `published`。同进程中后来加入的回调也会跳过注册前的积压。
+2. **发布。** 写端使用文件锁串行提交。同一通道有多个发送端时，读端看到相同的提交顺序。设块数为 `N`，只要有活跃读者满足 `published - next >= N`，目标块就仍在使用。写端释放锁后重试，等待预算为 1 秒。长度、消息元数据和载荷全部写完后才用 release 操作发布新位置。
+3. **读取。** 分发线程对订阅的各通道轮询，每轮每通道最多取一条。它用 acquire 操作确认有新消息，从 `next % N` 对应的块中复制长度、元数据和载荷，再用 release 操作推进 `next`。回调只使用进程内副本。写端用 acquire 操作查看读者进度，因此不会与未完成的复制重叠。
+4. **扩容。** [ShmConf](../transport/shm/shm_conf.cpp) 按实际序列化长度确定容量。分档上限依次为 16 KiB、128 KiB、1 MiB、8 MiB、16 MiB 和 32 MiB，对应 512、128、64、32、16 和 8 个块。需要更大分档时先等所有读者读完旧段，再创建并切换新段。正常写入不会缩小分档。
+5. **退出。** 最后一个本地订阅者离开时注销该进程的读取位置。Linux 的 OFD 记录锁随对应的打开文件描述释放，写端据此区分进程异常退出和仍在运行的慢读者。最后一个端点正常关闭时回收控制区和数据段。若全部进程被强制终止，资源可能保留至同名通道重新打开。应用应先创建子进程，再初始化通信端点。
+
+`Transmit()` 超时返回 `false`，不会覆盖旧消息。成功返回也不表示每个回调已执行完毕。没有在线读者时不保存样本。单个分发线程内的慢回调会推迟其他回调，建议将耗时任务转交工作线程。
+
+<details>
+<summary>旧版 SHM 的数据块和通知机制，仅供阅读底层组件时参考</summary>
+
 
 基于`shm`的通信代码目录为：`cmw/transport/shm`
 
@@ -380,6 +396,8 @@
   }
   ```
 
+</details>
+
 ## 3. 发送方的设计
 
 ### 3.1 基于FastRtps的Transmitter
@@ -431,7 +449,13 @@
 
 - 在`Transmit`内部会对`ChangeMsg`数据进行序列化，变成`string`类型的一段字符串数据流，然后通过`RtpsWriter`发送出去
 
-### 3.2 基于Shm的Transmitter
+### 3.2 基于 SHM 的发送端
+
+使用 `CreateTransmitter<T>(attr, OptionalMode::SHM)` 创建发送端。先检查返回指针，再逐次检查 `Transmit()` 的返回值。应用示例见[跨进程突发测试](../tests/shm_delivery_test.cpp)。
+
+<details>
+<summary>旧版发送端调用流程</summary>
+
 
 基于`Shm`的`Transmitter`和基于`FastRtps`的`Transmitter`在设计上基本相似，区别就在于将底层的通信机制换成了`shm`，
 
@@ -511,6 +535,8 @@
       //通知接收数据的进程处理数据,发送ReadableInfo
       return notifier_->Notify(readable_info);
   ```
+
+</details>
 
 ## 4.接收方的设计
 
@@ -704,6 +730,8 @@
 
 - 到最后在说一下，`Reader`内部的回调在执行`RtpsDispatcher::OnMessage`函数时会将从发送方拿到的数据一次赋值给此函数的三个参数，这样整个回调流程就走通了
 
-### 4.2 基于Shm的Receiver
+### 4.2 基于 SHM 的接收端
+
+使用 `CreateReceiver<T>(attr, callback, OptionalMode::SHM)` 注册回调。当前实现见[分发线程](../transport/dispatcher/shm_dispatcher.cpp)。下图是旧版接收端的结构。
 
 ![cmw订阅端软件架构SHM](image/cmw订阅端软件架构SHM.png)

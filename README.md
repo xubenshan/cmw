@@ -95,7 +95,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 25 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 29 项 CTest 用例。
 
 ## 避障仿真
 
@@ -217,9 +217,19 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 | 方式 | 适用范围 | 传输过程 | 使用要点 |
 | --- | --- | --- | --- |
 | RTPS | 同进程、同机跨进程、网络可达的跨机通信 | 使用 Fast DDS 的 RTPS 接口，通过写端与读端收发序列化数据 | `Node` 默认使用此路径。跨机运行时设置 `CMW_IP` 并确认双方可以完成发现 |
-| SHM | 同一台主机上可以共享内存段的进程 | 发送端写入共享内存块，通知接收端按通道和块索引读取 | 两端都要在 `Transport` 接口中显式选择 `OptionalMode::SHM`。当前实现仍包含序列化和内存拷贝 |
+| SHM | 同一台主机上可以共享内存段的进程 | 每个通道使用有界环形队列。发送端按序发布，各接收进程独立记录读取进度 | 两端都要在 `Transport` 接口中显式选择 `OptionalMode::SHM`。当前实现仍包含序列化和内存拷贝 |
 
 `Node` 目前不会根据节点位置自动切换到 SHM。直接使用底层接口时，分别调用 `CreateTransmitter<T>` 与 `CreateReceiver<T>`，为两端设置一致的话题名、通道 ID、消息类型和传输模式。完整初始化与退出流程见[跨进程通信测试](tests/transport_process_test.cpp)。
+
+### 共享内存的交付与背压
+
+同一通道中，每个接收进程只占用一个读取位置，进程内的多个订阅者由分发线程依次调用。读端将消息和元数据复制到本地后推进读取位置。所有活跃读端复制完某个块，写端才可复用它。晚加入的订阅者从注册后的新消息开始接收。
+
+队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后 `Transmit()` 返回 `false`，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
+
+- 容量根据序列化后的大小分档，最多 512 块，单条上限 32 MiB。每通道最多注册 64 个接收进程。SHM 的容量与等待策略独立于下表的 DDS QoS 设置。
+- 两端需要使用相同的 Linux 用户、主机 IP 配置和 IPC 命名空间，并共享 `/dev/shm`。请在初始化通信端点前完成 `fork()`。升级时需要同时更新并重启 SHM 收发端，旧版按块索引通知的进程无法与新版互通。
+- 详见[共享内存队列实现](transport/shm/shm_queue.cpp)和[慢消费者复测方法](doc/transport_benchmark.md#共享内存高负载测试)。
 
 ### QoS 与订阅队列
 
@@ -264,12 +274,13 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 测试范围 | 主要检查内容 |
 | --- | --- |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
-| SHM 和 RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。RTPS 还测试序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
+| SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
+| RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。另测序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | 节点与仿真 | 同一话题的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 19 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 23 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量传输性能
 
@@ -321,7 +332,7 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' --output-o
 | 找不到 Fast DDS 头文件或链接库 | 核对 `FASTDDS_PREFIX` 和 `build/CMakeCache.txt` 中实际找到的头文件与库。切换安装来源时，使用新的构建目录重新配置 |
 | 仿真提示设置 `CMW_PATH` | 在源码根目录执行 `export CMW_PATH="$PWD"`，确认 `conf/cmw.pb.conf`、`conf/robot_pipeline.conf` 均可读取 |
 | 能查到订阅者，首条消息却没有收到 | 检查 DDS 匹配与 QoS，先用可重复的探测消息验证回调，再发送正式数据 |
-| 低频正常，高频出现跳帧 | 记录帧号和回调耗时，逐项调整发布频率、DDS 历史深度和订阅待处理队列。SHM 还需留意慢消费者读取前数据块已被复用的情况 |
+| 低频正常，高频出现跳帧 | 记录帧号和回调耗时，逐项调整发布频率、DDS 历史深度和订阅待处理队列。SHM 应检查 `Transmit()` 的返回值和发送耗时，确认慢消费者是否导致写入超时 |
 | 同机可通信，跨机收不到 | RTPS 默认使用 `127.0.0.1`。在两端分别把 `CMW_IP` 设为各自可达的网卡地址，检查网络能否传递发现流量与业务数据。回环测试只验证本机收发 |
 
 ## 源码导航
@@ -333,7 +344,7 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' --output-o
 | 生命周期与节点 | [初始化与清理](init.cpp)、[Node](node/node.h)、[Publisher](node/publisher.h)、[Subscriber](node/subscriber.h) | [节点交付测试](tests/node_test.cpp) |
 | 拓扑发现 | [TopologyManager](discovery/topology_manager.h)、[ChannelManager](discovery/specific_manager/channel_manager.cpp) | [拓扑管理](doc/topology.md) |
 | 消息编码 | [DataStream](serialize/data_stream.h)、[Serializable](serialize/serializable.h) | [序列化设计](doc/serialize.md) |
-| 传输与分发 | [Transport](transport/transport.h)、[RTPS 写端](transport/rtps/serialized_writer.cpp)、[共享内存段](transport/shm/segment.cpp) | [传输层](doc/transport.md)、[Fast RTPS](doc/fastrtps.md) |
+| 传输与分发 | [Transport](transport/transport.h)、[RTPS 写端](transport/rtps/serialized_writer.cpp)、[共享内存队列](transport/shm/shm_queue.cpp) | [传输层](doc/transport.md)、[Fast RTPS](doc/fastrtps.md) |
 | 数据缓存 | [DataDispatcher](data/data_dispatcher.h)、[DataVisitor](data/data_visitor.h)、[Blocker](blocker/blocker.h) | [订阅端接收与分发](node/subscriber_base.h) |
 | 任务调度 | [Classic 调度策略](scheduler/policy/scheduler_classic.cpp)、[CRoutine](croutine/croutine.cpp) | [调度器](doc/scheduler.md)、[协程](doc/croutine.md) |
 | 测试与基准 | [测试用例](tests/)、[传输基准](benchmark/transport_benchmark.cpp)、[批量脚本](benchmark/run_transport_matrix.py) | [指标定义和实验方法](doc/transport_benchmark.md) |
