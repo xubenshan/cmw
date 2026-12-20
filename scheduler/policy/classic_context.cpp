@@ -8,6 +8,12 @@ namespace scheduler {
 
 using croutine::RoutineState;
 
+bool ClassicContext::Idle() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !running_ && !ready_mask_ &&
+           (timers_.empty() || timers_.begin()->first > Clock::now());
+}
+
 void ClassicContext::MakeReady(const Routine& cr) {
     cr->set_state(RoutineState::READY);
     phases_.at(cr.get()) = Phase::READY;
@@ -85,16 +91,13 @@ ClassicContext::Routine ClassicContext::NextRoutine() {
     queue.pop_front();
     if (queue.empty()) ready_mask_ &= ~(1u << priority);
     phases_.at(cr.get()) = Phase::RUNNING;
-
-    // A long callback must not strand another ready task or an unarmed timer.
-    const bool handoff = ready_mask_ || (!timers_.empty() && timers_.begin()->first < armed_);
-    lock.unlock();
-    if (handoff) work_.notify_one();
+    running_ = true;
     return cr;
 }
 
 void ClassicContext::OnYield(const Routine& cr) {
     std::unique_lock<std::mutex> lock(mutex_);
+    running_ = false;
     if (phases_.at(cr.get()) == Phase::REMOVING) {
         phases_.erase(cr.get());
         cr->Release();
@@ -102,8 +105,6 @@ void ClassicContext::OnYield(const Routine& cr) {
         retired_.notify_all();
         return;
     }
-    // The current worker goes straight back to NextRoutine. If it takes
-    // another job, NextRoutine hands off any remaining work to a peer.
     Schedule(cr);
 }
 
@@ -124,15 +125,11 @@ void ClassicContext::Schedule(const Routine& cr) {
 void ClassicContext::Wait() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_ && !ready_mask_) {
-        if (timers_.empty() || timers_.begin()->first >= armed_) {
+        if (timers_.empty()) {
             work_.wait(lock);
         } else {
-            // Only one worker needs the earliest deadline. A newly inserted
-            // earlier timer can be covered by another worker immediately.
             const auto deadline = timers_.begin()->first;
-            armed_ = deadline;
             work_.wait_until(lock, deadline);
-            if (armed_ == deadline) armed_ = Clock::time_point::max();
         }
         ExpireTimers();
     }

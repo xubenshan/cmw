@@ -61,14 +61,24 @@ SchedulerClassic::SchedulerClassic(){
     CreateProcessor();
 }
 
+size_t SchedulerClassic::Group::SelectWorker() {
+    // Start at the next worker on each dispatch. In particular, long-lived
+    // subscriptions and Async workers should not all start on the same thread.
+    size_t target = next;
+    for (size_t i = 0; i < workers.size(); ++i) {
+        const auto candidate = (next + i) % workers.size();
+        if (workers[candidate]->Idle()) {
+            target = candidate;
+            break;
+        }
+    }
+    next = (target + 1) % workers.size();
+    return target;
+}
+
 void SchedulerClassic::CreateProcessor(){
     for(auto& group : classic_conf_.groups){
-        auto& ctx = groups_[group.name];
-        if (!ctx) {
-            ctx = std::make_shared<ClassicContext>();
-            pctxs_.emplace_back(ctx);
-        }
-
+        auto& workers = groups_[group.name].workers;
         auto proc_num = group.processor_num;
         if(task_pool_size_ == 0){
             task_pool_size_ = proc_num;
@@ -88,6 +98,11 @@ void SchedulerClassic::CreateProcessor(){
         }
         // 根据proc_num数量创建Processor
         for(uint32_t i=0; i<proc_num; i++){
+            // Each worker owns its ready queues and timers. A suspended C++
+            // stack may contain cached addresses of thread-local objects.
+            auto ctx = std::make_shared<ClassicContext>();
+            workers.push_back(ctx);
+            pctxs_.push_back(ctx);
             auto proc = std::make_shared<Processor>();
             proc->BindContext(ctx);
 
@@ -107,8 +122,8 @@ bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr){
     const auto& group = task == cr_confs_.end()
                             ? classic_conf_.groups.front().name
                             : task->second.group_name;
-    const auto context = groups_.find(group);
-    if (context == groups_.end()) {
+    auto context = groups_.find(group);
+    if (context == groups_.end() || context->second.workers.empty()) {
         AERROR << "No processor for scheduler group " << group;
         return false;
     }
@@ -125,23 +140,27 @@ bool SchedulerClassic::DispatchTask(const std::shared_ptr<CRoutine>& cr){
         if (stop_.load() || id_cr_.find(cr->id()) != id_cr_.end()) {
             return false;
         }
-        // Reserve the coroutine for this group until it has been detached.
-        // Its phase under the group lock serializes individual resumes.
+        // Reserve the coroutine until it has been detached. Thread affinity
+        // starts at dispatch. A caller handing over a manually suspended stack
+        // must ensure that it is safe to transfer to a scheduler thread.
         if (cr->stopped() || cr->state() == croutine::RoutineState::FINISHED ||
             !cr->Acquire()) {
             return false;
         }
         cr->set_group_name(group);
         cr->set_priority(priority);
-        std::weak_ptr<ClassicContext> weak_group = context->second;
+        const auto slot = context->second.SelectWorker();
+        cr->set_processor_id(static_cast<int>(slot));
+        const auto& owner = context->second.workers[slot];
+        std::weak_ptr<ClassicContext> weak_owner = owner;
         std::weak_ptr<CRoutine> weak_cr = cr;
-        cr->SetWakeCallback([weak_group, weak_cr] {
-            auto ctx = weak_group.lock();
+        cr->SetWakeCallback([weak_owner, weak_cr] {
+            auto ctx = weak_owner.lock();
             auto routine = weak_cr.lock();
             if (ctx && routine) ctx->Notify(routine, true);
         });
         id_cr_.emplace(cr->id(), cr);
-        context->second->Add(cr);
+        owner->Add(cr);
     }
     return true;
 }
@@ -156,7 +175,7 @@ bool SchedulerClassic::NotifyProcessor(uint64_t crid) {
 }
 
 void SchedulerClassic::NotifyRoutine(const std::shared_ptr<CRoutine>& cr) {
-    groups_.at(cr->group_name())->Notify(cr);
+    groups_.at(cr->group_name()).workers.at(cr->processor_id())->Notify(cr);
 }
 
 bool SchedulerClassic::RemoveTask(const std::string& name) {
@@ -177,7 +196,7 @@ bool SchedulerClassic::RemoveCRoutine(uint64_t crid){
     // Reserve the name while waiting so concurrent removers can also wait
     // for the in-flight callback. Only the caller that unlinked it may erase
     // the entry. Its local shared_ptr keeps destruction outside the lock.
-    if (!groups_.at(cr->group_name())->RemoveCRoutine(cr)) {
+    if (!groups_.at(cr->group_name()).workers.at(cr->processor_id())->RemoveCRoutine(cr)) {
         return false;
     }
 

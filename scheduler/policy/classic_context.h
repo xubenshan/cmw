@@ -20,12 +20,13 @@ constexpr uint32_t MAX_PRIO = 20;
 static_assert(MAX_PRIO <= 32, "ready priorities must fit the bit mask");
 constexpr char DEFAULT_GROUP_NAME[] = "default_grp";
 
-// All workers of one group share one context. Only the scheduling transitions
-// take its lock. User code always runs outside it.
+// A single Classic worker consumes this context. Other threads may enqueue,
+// notify or remove tasks. User code always runs outside the context lock.
 class ClassicContext : public ProcessorContext {
  public:
     using Routine = std::shared_ptr<CRoutine>;
 
+    bool Idle();
     void Add(const Routine& cr);
     void Notify(const Routine& cr, bool interrupt_sleep = false);
     bool RemoveCRoutine(const Routine& cr);
@@ -53,7 +54,7 @@ class ClassicContext : public ProcessorContext {
     std::array<std::deque<Routine>, MAX_PRIO> ready_;
     uint32_t ready_mask_ = 0;
     std::multimap<Clock::time_point, Routine> timers_;
-    Clock::time_point armed_ = Clock::time_point::max();
+    bool running_ = false;
 };
 
 }  // namespace scheduler

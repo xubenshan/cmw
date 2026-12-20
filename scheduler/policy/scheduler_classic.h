@@ -36,7 +36,15 @@ private:
     std::unordered_map<std::string, ClassicTask> cr_confs_;
 
     ClassicConf classic_conf_;
-    std::unordered_map<std::string, std::shared_ptr<ClassicContext>> groups_;
+    struct Group {
+        // Only DispatchTask advances next, under id_cr_lock_. The vector is
+        // populated at startup and never resized after scheduler publication.
+        std::vector<std::shared_ptr<ClassicContext>> workers;
+        size_t next = 0;
+
+        size_t SelectWorker();
+    };
+    std::unordered_map<std::string, Group> groups_;
 };
 
 

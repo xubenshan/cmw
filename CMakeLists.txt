@@ -92,6 +92,12 @@ if(BUILD_TESTING)
     set_tests_properties(context_pool_concurrent PROPERTIES
         TIMEOUT 30 RUN_SERIAL TRUE)
 
+    add_executable(cmw_test_classic_resume tests/classic_resume_test.cpp)
+    target_link_libraries(cmw_test_classic_resume PRIVATE cmw)
+    add_test(NAME classic_resume COMMAND cmw_test_classic_resume)
+    set_tests_properties(classic_resume PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/classic" TIMEOUT 20 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_serialize tests/data_stream_test.cpp)
     target_link_libraries(cmw_test_serialize PRIVATE cmw)
     add_test(NAME data_stream_regression COMMAND cmw_test_serialize)
