@@ -12,6 +12,8 @@
 #include <cmw/croutine/croutine.h>
 #include <cmw/data/data_visitor_base.h>
 #include <cmw/init.h>
+#include <cmw/scheduler/policy/classic_context.h>
+#include <cmw/scheduler/processor.h>
 #include <cmw/scheduler/scheduler_factory.h>
 #include <cmw/task/task.h>
 
@@ -123,6 +125,44 @@ std::shared_ptr<CRoutine> MakeRoutine(const std::string& name,
     routine->set_name(name);
     routine->set_id(GlobalData::RegisterTaskName(name));
     return routine;
+}
+
+bool ProcessorSnapshots() {
+    auto context = std::make_shared<scheduler::ClassicContext>();
+    scheduler::Processor worker;
+    worker.BindContext(context);
+    const auto tid = worker.Tid().load();
+    auto idle = worker.ProcSnapshot();
+    CHECK(idle->processor_id == tid && !idle->execute_start_time && idle->routine_name.empty());
+
+    // Keep the worker in each routine while the observer takes a snapshot.
+    // Retaining an earlier result must not expose subsequent task switches.
+    auto stage = std::make_shared<std::atomic<int>>(0);
+    auto run = [stage](int step) {
+        *stage = step;
+        Wait([&] { return stage->load() != step; });
+    };
+    auto first = MakeRoutine(std::string(128, 'a'), [run] { run(1); });
+    auto second = MakeRoutine("short", [run] { run(3); });
+    CHECK(first->Acquire() && second->Acquire());
+    context->Add(first);
+    context->Add(second);
+    CHECK(Wait([&] { return stage->load() == 1; }));
+    auto snap = worker.ProcSnapshot();
+    const auto start = snap->execute_start_time.load();
+    CHECK(start && snap->processor_id == tid && snap->routine_name == first->name());
+    CHECK(!idle->execute_start_time && idle->routine_name.empty());
+    *stage = 2;
+    CHECK(Wait([&] { return stage->load() == 3; }));
+    auto next = worker.ProcSnapshot();
+    CHECK(next->execute_start_time && next->routine_name == second->name());
+    *stage = 4;
+    CHECK(Wait([&] { return !worker.ProcSnapshot()->execute_start_time; }));
+    CHECK(worker.ProcSnapshot()->routine_name.empty());
+    CHECK(snap->execute_start_time == start && snap->routine_name == first->name());
+    CHECK(next->execute_start_time && next->routine_name == second->name());
+    CHECK(context->RemoveCRoutine(first) && context->RemoveCRoutine(second));
+    return true;
 }
 
 bool DispatchSuspended(Scheduler* sched) {
@@ -269,6 +309,7 @@ bool GroupsAndPriorities(Scheduler* sched) {
 }
 
 bool Run(Scheduler* sched) {
+    CHECK(ProcessorSnapshots());
     CHECK(NotifyBeforeYield(sched, RoutineState::DATA_WAIT, 1));
     CHECK(NotifyBeforeYield(sched, RoutineState::IO_WAIT, 1024));
     CHECK(NotifyBeforeYield(sched, RoutineState::DATA_WAIT, 1, false));
@@ -288,11 +329,23 @@ int main(int argc, char** argv) {
     if (mode == "--groups") GlobalData::Instance()->SetProcessGroup("classic_test");
     if (mode == "--fallback") GlobalData::Instance()->SetProcessGroup("fallback_test");
     auto* sched = hnu::cmw::scheduler::Instance();
+    std::atomic<bool> inspecting{true};
+    std::thread observer;
+    if (sched && mode.empty()) {
+        observer = std::thread([&] {
+            while (inspecting.load()) {
+                sched->CheckSchedStatus();
+                std::this_thread::sleep_for(5ms);
+            }
+        });
+    }
     const bool ok = sched && (mode == "--idle" ||
         (mode == "--groups" ? GroupsAndPriorities(sched) : Run(sched)));
     std::this_thread::sleep_for(10ms);
     const auto start = Clock::now();
     hnu::cmw::Clear();
+    inspecting = false;
+    if (observer.joinable()) observer.join();
     alarm(0);
     if (Clock::now() - start >= 2s) {
         std::cerr << "Classic scheduler shutdown took at least 2 seconds\n";

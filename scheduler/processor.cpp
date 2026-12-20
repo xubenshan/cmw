@@ -22,22 +22,37 @@ Processor::Processor() { running_.store(true); }
 
 Processor::~Processor() { Stop(); }
 
+std::shared_ptr<Snapshot> Processor::ProcSnapshot() {
+    auto snap = std::make_shared<Snapshot>();
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    snap->processor_id = tid_.load();
+    const auto start = execute_start_time_.load(std::memory_order_relaxed);
+    if (start) {
+        snap->execute_start_time = start;
+        snap->routine_name = routine_name_;
+    }
+    return snap;
+}
+
 void Processor::Run(){
     tid_.store(static_cast<int>(syscall(SYS_gettid)));
-
-    snap_shot_->processor_id.store(tid_);
 
     while (cyber_likely(running_.load()))
     {
         if(cyber_likely(context_ != nullptr)){
             auto croutine = context_->NextRoutine();
             if(croutine){
-                snap_shot_->execute_start_time.store(hnu::cmw::Time::Now().ToNanosecond());
-                snap_shot_->routine_name = croutine->name();
+                {
+                    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+                    routine_name_ = croutine->name();
+                    execute_start_time_.store(Time::Now().ToNanosecond(), std::memory_order_relaxed);
+                }
                 croutine->Resume();
+                // Going idle only changes the timestamp. The next name change
+                // takes the lock, so a reader can finish copying this name.
+                execute_start_time_.store(0, std::memory_order_relaxed);
                 context_->OnYield(croutine);
             }else {
-                snap_shot_->execute_start_time.store(0);
                 if (context_->Stopped()) break;
                 context_->Wait();
             }

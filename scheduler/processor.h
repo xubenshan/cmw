@@ -37,7 +37,8 @@ public:
     std::thread* Thread() { return &thread_; }
 
     std::atomic<pid_t>& Tid();
-    std::shared_ptr<Snapshot> ProcSnapshot() { return snap_shot_; }
+    // Each call returns a point-in-time copy, including the routine name.
+    std::shared_ptr<Snapshot> ProcSnapshot();
     
 private:
     std::shared_ptr<ProcessorContext> context_;
@@ -50,7 +51,9 @@ private:
     std::atomic<pid_t> tid_{-1};
     std::atomic<bool> running_{false};
 
-    std::shared_ptr<Snapshot> snap_shot_ = std::make_shared<Snapshot>();
+    std::mutex snapshot_mutex_;
+    std::string routine_name_;
+    std::atomic<uint64_t> execute_start_time_{0};
 };
 }
 }

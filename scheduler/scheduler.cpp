@@ -97,21 +97,33 @@ void Scheduler::Shutdown() {
     RemoveCRoutine(id);
   }
 
-  for(auto& processor : processors_){
+  std::vector<std::shared_ptr<Processor>> processors;
+  {
+    std::lock_guard<std::mutex> lock(processors_mutex_);
+    processors.swap(processors_);
+  }
+  for(auto& processor : processors){
     processor->Stop();
   }
 
-  processors_.clear();
   pctxs_.clear();
 }
 
 void Scheduler::CheckSchedStatus(){
+  std::vector<std::shared_ptr<Processor>> processors;
+  {
+    std::lock_guard<std::mutex> lock(processors_mutex_);
+    if (stop_.load()) return;
+    processors = processors_;
+  }
   std::string snap_info;
   auto now = Time::Now().ToNanosecond();
-  for (auto processor : processors_) {
+  for (const auto& processor : processors) {
     auto snap = processor->ProcSnapshot();
-    if (snap->execute_start_time.load()) {
-      auto execute_time = (now - snap->execute_start_time.load()) / 1000000;
+    const auto start = snap->execute_start_time.load();
+    if (start) {
+      // A worker may have switched to a new routine since the scan began.
+      const auto execute_time = now > start ? (now - start) / 1000000 : 0;
       snap_info.append(std::to_string(snap->processor_id.load()))
           .append(":")
           .append(snap->routine_name)

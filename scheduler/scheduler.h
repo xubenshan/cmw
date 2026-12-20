@@ -75,6 +75,8 @@ protected:
     AtomicRWLock id_cr_lock_;
     std::unordered_map<uint64_t, std::shared_ptr<CRoutine>> id_cr_;
     std::vector<std::shared_ptr<ProcessorContext>> pctxs_;
+    // Workers are created before publication. Synchronize inspection and teardown.
+    std::mutex processors_mutex_;
     std::vector<std::shared_ptr<Processor>> processors_;
 
     std::unordered_map<std::string, InnerThread> inner_thr_confs_;
