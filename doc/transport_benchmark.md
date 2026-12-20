@@ -1,0 +1,105 @@
+# CMW 通信基准与自动化回归
+
+从项目根目录运行。默认构建使用 C++14，批量脚本只依赖 Python 3 标准库。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+export CMW_PATH=$PWD
+```
+
+## 先检查消息交付
+
+```bash
+./build/cmw_benchmark_transport shm --count 100 --rate 100 --strict
+./build/cmw_benchmark_transport rtps --count 100 --rate 100 --strict
+./build/cmw_benchmark_transport rtps --mode local --size 65536 --consumers 2
+```
+
+默认 `--mode process` 在初始化 CMW 前 fork。子进程发布，父进程订阅并打印统计。两者通过 Unix 套接字交换配置、就绪信号、进度和资源计数。探测帧和计量帧都经过 CMW。使用 `--mode local` 时，发布线程和接收端位于同一进程。
+
+发布者重复发送与测量载荷等大的 0 号探测帧，所有消费者收到后才开始计时。正式序号从 1 到 N，基准程序不会重发正式序号。发布端发送结束后保持存活，让接收端等待在途消息。收齐时再留出 5 ms 的静默窗口观察排队的重复消息，延长最多 20 ms，且不超过配置的等待时长。单次实验中的数据仅代表这一观测窗口。
+
+| 参数 | 默认值 | 含义 |
+|---|---|---|
+| `--size` | 1024 | 业务载荷字节数，允许 1 到 4194304。序号、时间戳和序列化开销另计 |
+| `--count` | 1000 | 发布消息数，与消费者数量之积最多 1600 万，限制精确统计的内存开销 |
+| `--rate` | 0 | 目标频率，单位 Hz。0 表示连续发送，正值使用单调时钟按绝对时间调度 |
+| `--consumers` | 1 | 同一接收进程内创建 1 到 8 个订阅者。CMW 按话题复用底层 Reader，各回调共享分发资源 |
+| `--slow-us` | 0 | 给第一个消费者的每次正式回调增加处理时间，单位微秒。其他消费者也可能因共享分发线程而排队 |
+| `--drain-ms` | 1000 | 发送完成后允许在途消息继续到达的时间。超过窗口的消息记为未交付 |
+| `--depth` | 2 | 仅限 DDS，可靠、易失、KEEP_LAST 的历史深度，可选 1 到 64 |
+| `--strict` | 关闭 | 出现丢失、重复或乱序时也返回非零状态。CTest 正常投递用例采用该模式 |
+
+默认模式允许带有丢失或重复的负载测试正常输出统计。无法创建端点、连接失败、消息无效、没有任何有效交付等会返回非零状态。整条命令需要硬性时间上限时可用 Linux 的 `timeout`，批量脚本已对每个实验的进程组设置超时。
+
+## 指标解释
+
+末尾以 `transport_shm`、`transport_rtps` 或 `transport_ros2` 开头的一行给出测量结果。CSV 中的 `run_status` 反映实验进程是否正常执行，`delivery_status` 反映消息交付质量。检查两列可区分程序故障和过载缺帧。
+
+| 字段 | 计算方法 |
+|---|---|
+| `expected` | 发送数量乘消费者数量 |
+| `received`、`messages` | 按消费者和序号去重后的有效投递数，两个字段值相同 |
+| `lost`、`loss_pct` | 应投递数减去有效投递数，百分比以应投递数为分母 |
+| `duplicates`、`duplicate_pct` | 同一消费者再次收到同一序号的次数，百分比以全部合法到达次数为分母 |
+| `out_of_order`、`out_of_order_pct` | 首次到达但序号小于该消费者此前最高序号的次数，百分比以有效投递数为分母 |
+| `invalid` | 超范围序号、错误长度或载荷首尾标记异常。计量路径不对整个载荷做校验和，跨进程功能测试另行核对完整内容 |
+| `throughput_msg_per_s` | 有效投递数除以观测秒数。多消费者时是汇总投递速率。计时截止于发送结束与最后一次有效投递中较晚者，排除等待丢失消息的空闲尾段 |
+| `p50_ns`、`p95_ns`、`p99_ns`、`p999_ns`、`max_ns` | 从发布调用前到接收回调完成指定处理延迟的纳秒数。每次有效投递仅计一次，分位数取升序第 ceil(p × N) 项，P99.9 对小样本常等于最大值 |
+| `tx_*`、`rx_*` | 基于 Linux getrusage 的进程 CPU 微秒、CPU 百分比、峰值 RSS（KiB）、主动和被动上下文切换次数。峰值 RSS 是进程生命周期高水位 |
+| `cpu_us_per_delivery` | 两侧 CPU 时间之和除以有效投递数。同进程模式仅统计一次进程 CPU |
+| `tx_window_ns`、`rx_window_ns` | 两侧资源观测时长。接收端包含等待缺失消息的时间。CPU 百分比按各自窗口计算，多线程可能超过 100% |
+
+同进程模式下 `resource_scope=combined`，进程资源统一记在 `rx_*`，`tx_*` 的资源计数置零。基准使用精确序号位图和延迟样本，会额外占用内存。长时间或大规模实验应预留统计内存和共享内存空间。
+
+## 批量运行、反复启动与慢消费者
+
+```bash
+python3 benchmark/run_transport_matrix.py --output build/smoke.csv
+python3 benchmark/run_transport_matrix.py --full --count 20 --output build/matrix.csv
+python3 benchmark/run_transport_matrix.py --repeat 3 --output build/restarts.csv
+./build/cmw_benchmark_transport shm --count 2000 --rate 0 --slow-us 1000 --drain-ms 3000
+./build/cmw_benchmark_transport rtps --size 1048576 --count 100 --rate 100 --depth 32
+./build/cmw_benchmark_transport rtps --size 1024 --count 60000 --rate 1000
+```
+
+脚本逐例启动独立程序，并立即追加一行 CSV。每次指定新文件名。快速模式每种通信路径跑 5 组，每组默认 20 条。完整模式默认每组 100 条，CMW 共 240 组。
+
+| 维度 | 取值 |
+|---|---|
+| 通信路径 | SHM、RTPS |
+| 进程模型 | 同进程、跨进程 |
+| 载荷 | 64 B、1 KiB、64 KiB、1 MiB、4 MiB |
+| 消费者 | 1、2、4、8 |
+| 目标频率 | 100 Hz、1000 Hz、连续发送 |
+
+`--repeat` 覆盖每轮完整退出后重新启动。进程运行中异常退出和超时由 CTest 的 `transport_*_early_exit` 与 `transport_*_timeout` 单独验证。
+
+持续高负载可能使 SHM 数据块回绕复用，或让 DDS 的有限历史窗口淘汰尚未送达的样本。观察 `lost`、`duplicates` 和实际吞吐，并用相同数据量改变发送频率、处理延迟或历史深度进行复测。程序报告的是应用端观测结果，单凭这些计数无法定位底层丢失原因。
+
+## 两台机器上的 RTPS
+
+两端须能建立控制连接并完成 Fast DDS 发现，`CMW_IP` 分别设为本机可达网卡地址。控制连接为单次、无认证的 TCP 连接，只在可信测试网段使用。示例地址需要替换为两端实际地址，先在接收机运行第一条，再在发布机运行第二条。
+
+```bash
+CMW_IP=192.0.2.10 ./build/cmw_benchmark_transport rtps --listen 192.0.2.10:19450 --count 500 --rate 100
+CMW_IP=192.0.2.11 ./build/cmw_benchmark_transport rtps --connect 192.0.2.10:19450 --count 500 --rate 100
+```
+
+两端核对配置后开始测量。跨机默认输出延迟为 `NA`，吞吐率使用接收端发出开始信号后的本地时间窗口与发送时长中较长者，可能包括控制信号传播时间。仅在已独立验证两机系统时钟同步精度时，才给两端同时加 `--synced-clocks`。这会使用系统时间计算单向延迟，检测到负延迟会使该次延迟统计失效。程序无法检测所有时钟误差。CTest 的 `benchmark_split_roles` 仅覆盖回环地址上的独立进程、时钟选项及配置冲突。
+
+## 可选的 ROS 2 Fast DDS 对照
+
+已安装 ROS 2 Jazzy、rclcpp、std_msgs 和 rmw_fastrtps_cpp 时，可单独构建 C++17 对照目标。普通 CMW 构建不需要启用此选项。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+cmake -S . -B build_ros2 -DCMAKE_BUILD_TYPE=Release -DCMW_BUILD_ROS2_BENCHMARK=ON
+cmake --build build_ros2 -j2 --target cmw_benchmark_ros2
+ctest --test-dir build_ros2 -R '^benchmark_ros2_process$' --output-on-failure
+python3 benchmark/run_transport_matrix.py --ros2-binary build_ros2/cmw_benchmark_ros2 --output build/compare.csv
+```
+
+对照程序运行时检查实际 RMW 为 `rmw_fastrtps_cpp`，用 UInt8MultiArray 携带同样的业务字节数和 16 字节序号时间戳。两边共用发布节奏、发现预热、统计与退出逻辑。ROS 2 的订阅由单线程执行器处理，禁用 rclcpp 进程内捷径。Fast DDS 仍可选择本机共享内存。两边的消息编码和调度机制有差异，结果应理解为应用端到端对照。快速对照共 15 组，完整对照共 360 组。

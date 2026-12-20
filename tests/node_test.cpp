@@ -1,0 +1,122 @@
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include <cmw/init.h>
+
+namespace {
+
+using namespace std::chrono_literals;
+using hnu::cmw::CreateNode;
+using hnu::cmw::SubscriberConfig;
+using hnu::cmw::config::RoleAttributes;
+using hnu::cmw::discovery::TopologyManager;
+
+bool CheckNodeDelivery() {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<bool, 2> ready{};
+    std::array<uint64_t, 2> counts{};
+    bool valid = true;
+    auto listener = [&](size_t index) {
+        return [&, index](const std::shared_ptr<uint64_t>& message) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (*message == 0) {
+                ready[index] = true;
+            } else if (*message != ++counts[index]) {
+                std::cerr << "subscriber " << index << " expected "
+                          << counts[index] << ", got " << *message << '\n';
+                valid = false;
+            }
+            changed.notify_one();
+        };
+    };
+
+    const std::string suffix = std::to_string(getpid());
+    SubscriberConfig config;
+    config.channel_name = "/cmw/test/node/" + suffix;
+    // Preserve duplicates in the queue so a second delivery cannot be hidden
+    // by the default keep-latest policy.
+    config.pending_queue_size = 8;
+    auto source = CreateNode("source_" + suffix);
+    auto first = CreateNode("first_" + suffix);
+    auto second = CreateNode("second_" + suffix);
+    auto publisher = source->CreatePublisher<uint64_t>(config.channel_name);
+    auto sub1 = first->CreateSubscriber<uint64_t>(config, listener(0));
+    auto sub2 = second->CreateSubscriber<uint64_t>(config, listener(1));
+    if (!publisher || !sub1 || !sub2) {
+        std::cerr << "failed to create node endpoints\n";
+        return false;
+    }
+
+    // Probe actual delivery, as joining the topology precedes DDS matching.
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (true) {
+        if (!publisher->Publish(uint64_t{0})) {
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        if (changed.wait_for(lock, 50ms, [&] { return ready[0] && ready[1]; })) {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "node discovery timed out\n";
+            return false;
+        }
+    }
+
+    constexpr uint64_t shared = 16;
+    constexpr uint64_t total = shared + 4;
+    for (uint64_t sequence = 1; sequence <= total; ++sequence) {
+        if (sequence == shared + 1) {
+            sub1->Shutdown();
+            std::vector<RoleAttributes> remaining;
+            publisher->GetSubscribers(&remaining);
+            std::vector<RoleAttributes> removed;
+            TopologyManager::Instance()->channel_manager()->GetReadersOfNode(
+                first->Name(), &removed);
+            if (!removed.empty() || remaining.size() != 1 ||
+                remaining.front().node_name != second->Name()) {
+                std::cerr << "unexpected reader topology after shutdown\n";
+                return false;
+            }
+        }
+        if (!publisher->Publish(sequence)) {
+            std::cerr << "publish failed at " << sequence << '\n';
+            return false;
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!changed.wait_for(lock, 2s, [&] {
+                return !valid || (counts[0] == std::min(sequence, shared) &&
+                                  counts[1] == sequence);
+            }) || !valid) {
+            std::cerr << "delivery failed at " << sequence << " with counts "
+                      << counts[0] << ", " << counts[1] << '\n';
+            return false;
+        }
+    }
+    sub2->Shutdown();
+    std::lock_guard<std::mutex> lock(mutex);
+    return valid && counts[0] == shared && counts[1] == total &&
+           !publisher->HasSubscriber();
+}
+
+}  // namespace
+
+int main() {
+    if (!hnu::cmw::Init("cmw_node_test")) {
+        return 1;
+    }
+    const bool ok = CheckNodeDelivery();
+    hnu::cmw::Clear();
+    return ok ? 0 : 1;
+}

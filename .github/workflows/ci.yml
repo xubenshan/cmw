@@ -1,0 +1,24 @@
+name: cmw-ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libfastcdr-dev libfastrtps-dev \
+            libfoonathan-memory-dev uuid-dev
+      - name: Configure
+        run: cmake -S . -B build -DFASTDDS_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build -j2
+      - name: Test
+        env:
+          CMW_PATH: ${{ github.workspace }}
+        run: ctest --test-dir build --output-on-failure

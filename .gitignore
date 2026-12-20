@@ -1,0 +1,8 @@
+/build*/
+/.vscode/
+*.o
+*.out
+*.log
+*.so
+__pycache__/
+cmake-build-*/
