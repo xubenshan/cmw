@@ -24,7 +24,7 @@ PACED = ((64, 1000, 1500, 512), (1024, 1000, 1500, 512), (65536, 500, 750, 128),
          (1048576, 100, 200, 32), (4194304, 30, 120, 32))
 BURST_COUNTS = (50000, 30000, 4000, 600, 240)
 DROP_COUNTERS = ("queue_dropped_oldest", "queue_dropped_newest",
-                 "queue_dropped_timeout", "queue_dropped_shutdown")
+                 "queue_dropped_timeout", "queue_dropped_shutdown", "queue_dropped_overload")
 COUNTERS = ("attempted", "sent", "send_failed", "received", "lost", "invalid",
             "duplicates", "out_of_order", "deadline_missed", "queue_received",
             "queue_enqueued", "queue_dequeued", "queue_dropped", "queue_blocked",
@@ -132,6 +132,8 @@ def measure(args, work, transport, overflow, repeat):
         row["run_exit_code"] = proc.returncode
         metrics, diagnostic = parse_output(log, transport)
 
+    # Older baseline binaries predate the per-subscriber overflow counter.
+    metrics.setdefault("queue_dropped_overload", "0")
     for key, value in metrics.items():
         if key not in row:
             row[key] = value

@@ -1,8 +1,10 @@
 #ifndef CMW_NODE_SUBSCRIBER_H_
 #define CMW_NODE_SUBSCRIBER_H_
 
+#include <algorithm>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,7 +46,8 @@ public:
                         const CallbackFunc<MessageT>& subscriber_func = nullptr,
                         uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE,
                         OverflowPolicy policy = OverflowPolicy::DROP_OLDEST,
-                        uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS);
+                        uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS,
+                        uint32_t fanout_wait_capacity = DEFAULT_FANOUT_WAIT_CAPACITY);
     virtual ~Subscriber();
     bool Init() override;
     void Shutdown() override;
@@ -158,9 +161,18 @@ private:
     void OpenReceiver();
     const OverflowPolicy policy_;
     const uint32_t block_timeout_ms_;
+    const uint32_t fanout_wait_capacity_;
     std::shared_ptr<data::PendingQueue<MessageT>> queue_;
     PendingQueueStats final_stats_;
     void StopTask(std::unique_lock<std::mutex>& lock);
+    struct FanoutRegistry {
+        std::mutex mutex;
+        std::map<std::pair<uint64_t, OptionalMode>,
+                 std::vector<std::weak_ptr<data::PendingQueue<MessageT>>>> groups;
+    };
+    // A global Node can outlive the function-local static during shutdown.
+    std::shared_ptr<FanoutRegistry> fanout_;
+    void UpdateFanout(bool joining);
 
     mutable std::mutex lifecycle_mutex_;
     bool transitioning_ = false;
@@ -178,11 +190,12 @@ template <typename MessageT>
 Subscriber<MessageT>::Subscriber(const RoleAttributes& role_attr,
                         const CallbackFunc<MessageT>& subscriber_func,
                         uint32_t pending_queue_size, OverflowPolicy policy,
-                        uint32_t block_timeout_ms)
+                        uint32_t block_timeout_ms, uint32_t fanout_wait_capacity)
                         : SubscriberBase(role_attr),
                           pending_queue_size_(pending_queue_size),
                           subscriber_func_(subscriber_func),
-                          policy_(policy), block_timeout_ms_(block_timeout_ms) {
+                          policy_(policy), block_timeout_ms_(block_timeout_ms),
+                          fanout_wait_capacity_(fanout_wait_capacity) {
     // A retained loan pins a shared block and can prevent segment growth.
     blocker_.reset(new blocker::Blocker<MessageT>(blocker::BlockerAttr(
         kLoaned ? 0 : role_attr.qos_profile.depth, role_attr.channel_name)));
@@ -206,6 +219,34 @@ void Subscriber<MessageT>::Observe(){
     blocker_->Observe();
 }
 
+
+// Track actual local Node subscriptions, including a peer joining while
+// the shared receiver is blocked. No registry lookup on the data path.
+template <typename MessageT>
+void Subscriber<MessageT>::UpdateFanout(bool joining) {
+    if (joining) {
+        static auto registry = std::make_shared<FanoutRegistry>();
+        fanout_ = registry;
+    }
+    const auto key = std::make_pair(role_attr_.channel_id, role_attr_.transport_mode);
+    std::lock_guard<std::mutex> lock(fanout_->mutex);
+    auto& readers = fanout_->groups[key];
+    if (joining) {
+        readers.push_back(queue_);
+    } else {
+        readers.erase(std::remove_if(readers.begin(), readers.end(), [this](const auto& weak) {
+            auto reader = weak.lock();
+            return !reader || reader == queue_;
+        }), readers.end());
+    }
+    if (readers.empty()) {
+        fanout_->groups.erase(key);
+    } else {
+        for (auto& weak : readers) {
+            if (auto reader = weak.lock()) reader->SetShared(readers.size() > 1);
+        }
+    }
+}
 
 template <typename MessageT>
 void Subscriber<MessageT>::OpenReceiver() {
@@ -260,10 +301,11 @@ bool Subscriber<MessageT>::Init() {
         }
     };
     auto queue = std::make_shared<data::PendingQueue<MessageT>>(
-        pending_queue_size_, policy_, block_timeout_ms_);
+        pending_queue_size_, policy_, block_timeout_ms_, fanout_wait_capacity_);
     auto factory = croutine::CreateSingleRoutineFactory<MessageT>(func, queue);
     if (!scheduler::Instance()->CreateTask(factory, croutine_name_)) return false;
     queue_ = std::move(queue);
+    UpdateFanout(true);
     // RTPS registration can replay history synchronously. A callback must be
     // able to query its queue while the reader is being opened.
     transitioning_ = true;
@@ -297,6 +339,7 @@ void Subscriber<MessageT>::StopTask(std::unique_lock<std::mutex>& lock) {
     // Unblock producers before removing a receiver: SHM waits for its channel
     // worker, which may itself be waiting for this subscription to make space.
     queue_->Close();
+    UpdateFanout(false);
     if (receiver_) channel_manager_->Leave(role_attr_, RoleType::ROLE_READER);
     receiver_.reset();
     scheduler::Instance()->RemoveTask(croutine_name_);

@@ -97,7 +97,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 52 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 55 项 CTest 用例。
 
 ## 避障仿真
 
@@ -307,7 +307,7 @@ if (!pub->Publish(std::move(loan))) return false;
 
 **不同 SHM 通道的回调可以并行。** 每个接收进程有一个轮询线程，只检查各通道的发布进度并通知工作线程。每个活跃的「传输模式、通道 ID」组合有一个独立工作线程，负责取帧、解码和调用订阅者。图像和控制消息使用不同的话题时，耗时的图像回调不会占用控制通道的工作线程。两个回调如果访问同一份业务状态，应用需自行同步。
 
-直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程将消息交给各自的待处理队列。显式选择 `BLOCK` 时，队列满会让该线程等待，影响同通道其他订阅者。调度组有空闲工作线程时，其他订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
+直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程将消息交给各自的待处理队列。同进程同话题存在多个同模式订阅时，默认由各个 `BLOCK` 订阅分别暂存等待入队的消息。调度组有空闲工作线程时，其他订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
 
 队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后普通 SHM 的 `Transmit()` 返回 `false`，零拷贝的 `Loan()` 返回空借用，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
 
@@ -327,13 +327,14 @@ if (!pub->Publish(std::move(loan))) return false;
 | `pending_queue_size` | 控制订阅协程尚未处理的消息队列 | 必须大于 0，默认 1。增大队列可能增加排队延迟 |
 | `overflow_policy` | 指定订阅队列的溢出行为 | 默认 `DROP_OLDEST`。要求逐帧处理时可选 `BLOCK` |
 | `block_timeout_ms` | `BLOCK` 等待空位的单帧预算 | 默认 100 ms。0 表示等到有空位或订阅、进程关闭 |
+| `fanout_wait_capacity` | 多个本地订阅共享接收路径时，每个 `BLOCK` 订阅额外允许等待的帧数 | 默认 8。设为 0 时恢复同步等待，慢订阅可能阻塞同话题的其他订阅 |
 | `msg_size` | 提供 RTPS 初始缓存大小提示 | 写入时按实际序列化长度申请空间，较大的消息可以扩容 |
 
 [通用 QoS 配置](config/qos_profile.h)默认为 `KEEP_LAST`、深度 2、`RELIABLE`、`VOLATILE`。显式创建 [`SubscriberConfig`](node/node_channel_impl.h) 时，其构造函数把历史深度设为 1。进程内同一话题复用 RTPS 读端，如果后续订阅者要求的可靠性或持久性与已有读端冲突，创建会失败。
 
 ### 选择队列溢出策略
 
-三种传输模式都通过 `SubscriberConfig` 在订阅端设置。只需要最新状态时使用 `KEEP_LATEST`，要保留已经排队的任务时使用 `DROP_NEWEST`。默认 `DROP_OLDEST` 在满队列时只淘汰最早的一个待处理样本。下面的记录节点选择 `BLOCK`，让接收路径在队列满时等待空位。
+三种传输模式都通过 `SubscriberConfig` 在订阅端设置。只需要最新状态时使用 `KEEP_LATEST`，要保留已经排队的任务时使用 `DROP_NEWEST`。默认 `DROP_OLDEST` 在满队列时只淘汰最早的一个待处理样本。下面的记录节点选择 `BLOCK`，为每帧设置等待空位的时间上限。
 
 ```cpp
 using namespace hnu::cmw;
@@ -344,6 +345,7 @@ options.transport_mode = config::SHM;
 options.pending_queue_size = 32;
 options.overflow_policy = OverflowPolicy::BLOCK;
 options.block_timeout_ms = 100;
+options.fanout_wait_capacity = 8;
 auto sub = recorder->CreateSubscriber<std::uint64_t>(
     options, [](const std::shared_ptr<std::uint64_t>& mm) {
         std::cout << *mm << " mm\n";
@@ -355,10 +357,18 @@ const auto stats = sub->GetPendingQueueStats();
 std::cout << "received=" << stats.received << " dequeued=" << stats.dequeued
           << " pending=" << stats.pending << " peak=" << stats.high_watermark
           << " blocked=" << stats.blocked << " dropped=" << stats.Dropped()
+          << " waiting=" << stats.waiting << " overload=" << stats.dropped_overload
           << " timeout=" << stats.dropped_timeout << '\n';
 ```
 
-`BLOCK` 超时会丢弃本次入队的消息并计数。它会向接收路径施加背压，同一话题的其他订阅者也可能等待。不要在存在循环依赖的回调中配置无限等待。零拷贝订阅使用 `CreateZeroCopySubscriber(options, callback)`，借用对象在等待和排队期间仍占用共享块。完整语义、计数核对和实测结果见[队列溢出策略与性能对比](doc/node_queue.md)。
+**同一进程内有多个 Node 订阅同一话题时**，同模式、同消息类型的订阅共享接收路径。以记录和控制两个订阅为例，记录回调较慢，控制回调需要及时收到新帧。
+
+- 只有记录订阅时，`BLOCK` 让接收线程同步等空位。控制订阅加入时，已经阻塞的投递也能转入记录订阅自己的等待队列。只剩一个订阅后，后续投递恢复同步等待。
+- 多订阅时，记录订阅的待处理队列满后，接收线程把消息引用暂存在该订阅的等待队列，继续向控制订阅分发。协程取出一帧后，按顺序补入未超时的消息。首次出现限时等待时，该订阅才创建一个负责到期释放的线程，空闲时阻塞休眠，退订时回收。
+- 等待超时记入 `dropped_timeout`，等待队列已满或无法启动计时线程时拒收当前帧，记入 `dropped_overload`。只影响这个订阅。配置 `block_timeout_ms = 0` 可取消超时，等待容量仍然生效。需要严格同步背压时可设置 `fanout_wait_capacity = 0`，存在循环依赖的回调应避免无限等待。
+- 统计满足 `received = dequeued + pending + waiting + Dropped()`。`pending` 和 `high_watermark` 只计待处理队列，`waiting` 另计等待中的帧。退订时仍在两个队列中的消息记入 `dropped_shutdown`。
+
+零拷贝订阅通过 `CreateZeroCopySubscriber(options, callback)` 创建。等待中的借用仍会占用共享块，耗尽共享块会限制发布端。隔离入队等待也需要有可用的调度线程执行快回调。可参考[同话题多订阅测试](tests/node_fanout_test.cpp)和[此前单订阅性能对比](doc/node_queue.md)。
 
 ### 协程如何调度
 
@@ -403,10 +413,10 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | Node 通信 | [配置解析与异常输入](tests/node_config_test.cpp)、[三种模式共存及订阅生命周期](tests/node_transport_test.cpp)、[跨进程双向发现与零拷贝槽位校验](tests/node_transport_process_test.cpp) |
 | 节点与仿真 | RTPS 和普通 SHM 的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
-| 订阅队列 | [三种模式的四种队列策略](tests/node_queue_test.cpp)、精确丢弃统计、超时、退出唤醒和零拷贝借用归还 |
+| 订阅队列 | [三种模式的四种队列策略](tests/node_queue_test.cpp)、精确丢弃统计、超时、退出唤醒和零拷贝借用归还。[同话题多订阅测试](tests/node_fanout_test.cpp)检查快慢订阅隔离、动态切换和等待队列溢出 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端、三种传输模式的 Node 端到端交付 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 39 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 42 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量 Classic 调度开销
 

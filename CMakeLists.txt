@@ -147,12 +147,15 @@ if(BUILD_TESTING)
 
     add_executable(cmw_test_node_transport_process tests/node_transport_process_test.cpp)
     target_link_libraries(cmw_test_node_transport_process PRIVATE cmw)
+    add_executable(cmw_test_node_fanout tests/node_fanout_test.cpp)
+    target_link_libraries(cmw_test_node_fanout PRIVATE cmw)
     add_executable(cmw_test_node_queue tests/node_queue_test.cpp)
     target_link_libraries(cmw_test_node_queue PRIVATE cmw)
     foreach(mode IN ITEMS rtps shm shm_zero_copy)
         add_test(NAME node_${mode}_process COMMAND cmw_test_node_transport_process ${mode})
         add_test(NAME node_queue_${mode} COMMAND cmw_test_node_queue ${mode})
-        set_tests_properties(node_queue_${mode} PROPERTIES
+        add_test(NAME node_fanout_${mode} COMMAND cmw_test_node_fanout ${mode})
+        set_tests_properties(node_queue_${mode} node_fanout_${mode} PROPERTIES
             ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR};CMW_IP=127.0.0.1"
             TIMEOUT 30 RUN_SERIAL TRUE)
     endforeach()

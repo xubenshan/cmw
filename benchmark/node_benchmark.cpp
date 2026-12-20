@@ -345,6 +345,7 @@ bool Receive(const Settings& s, Control& peer) {
         << " queue_dropped_oldest=" << queue.dropped_oldest - warm.dropped_oldest
         << " queue_dropped_newest=" << queue.dropped_newest - warm.dropped_newest
         << " queue_dropped_timeout=" << queue.dropped_timeout - warm.dropped_timeout
+        << " queue_dropped_overload=" << queue.dropped_overload - warm.dropped_overload
         << " queue_dropped_shutdown=" << queue.dropped_shutdown - warm.dropped_shutdown
         << " queue_blocked=" << queue.blocked - warm.blocked
         << " queue_high_watermark=" << queue.high_watermark

@@ -1,6 +1,6 @@
 # Node 订阅队列溢出策略与性能对比
 
-> 本文记录提交 `9c3b6e3` 时的队列实现，使用当时的 16 线程轮询调度器。当前默认线程数为 2，详见 [Classic 调度器优化与实测](classic_scheduler.md)。在新版单独指定 `--workers 16` 只能还原线程数。
+> 本文记录提交 `9c3b6e3` 时的队列实现，使用当时的 16 线程轮询调度器。当前默认线程数为 2，详见 [Classic 调度器优化与实测](classic_scheduler.md)。在新版单独指定 `--workers 16` 只能还原线程数。本报告的单订阅测试不涉及后续增加的[同话题多订阅隔离与等待容量](../README.md#选择队列溢出策略)。
 
 [逐轮原始记录](results/queue-runs.csv) · [分组汇总](results/queue-summary.csv) · [旧版 Node 基准](node_benchmark.md) · [复测脚本](../benchmark/compare_node.py)
 

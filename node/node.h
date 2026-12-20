@@ -53,7 +53,7 @@ class Node {
     std::shared_ptr<Subscriber<T>> CreateSubscriber(
             const SubscriberConfig& options, const CallbackFunc<T>& callback = nullptr) {
         return AddSubscriber<T>(options.Attributes(), callback, options.pending_queue_size,
-                                options.overflow_policy, options.block_timeout_ms);
+                                options.overflow_policy, options.block_timeout_ms, options.fanout_wait_capacity);
     }
 
     template <typename T>
@@ -90,7 +90,7 @@ class Node {
         if (attr.transport_mode == MODE_DEFAULT) attr.transport_mode = SHM_ZERO_COPY;
         return AddSubscriber<const transport::ReadableLoan>(
             attr, callback, options.pending_queue_size, options.overflow_policy,
-            options.block_timeout_ms);
+            options.block_timeout_ms, options.fanout_wait_capacity);
     }
 
     void Observe();
@@ -113,11 +113,13 @@ class Node {
     std::shared_ptr<Subscriber<T>> AddSubscriber(
             RoleAttributes attr, const CallbackFunc<T>& callback, uint32_t pending,
             OverflowPolicy policy = OverflowPolicy::DROP_OLDEST,
-            uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS) {
+            uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS,
+            uint32_t fanout_wait_capacity = DEFAULT_FANOUT_WAIT_CAPACITY) {
         if (!node_channel_impl_->FillInAttr(
                 &attr, std::is_same<T, const transport::ReadableLoan>::value)) return nullptr;
         const auto key = std::make_pair(attr.channel_name, attr.transport_mode);
-        auto sub = std::make_shared<Subscriber<T>>(attr, callback, pending, policy, block_timeout_ms);
+        auto sub = std::make_shared<Subscriber<T>>(attr, callback, pending, policy,
+                                                   block_timeout_ms, fanout_wait_capacity);
         std::shared_ptr<SubscriberBase> retired;
         {
             // Reserve the key without holding the map lock during discovery.

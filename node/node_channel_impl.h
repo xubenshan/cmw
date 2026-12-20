@@ -25,6 +25,10 @@ struct SubscriberConfig {
     // For BLOCK only. Zero waits until space is available or the queue closes.
     uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS;
     OptionalMode transport_mode = MODE_DEFAULT;
+    // Only shared BLOCK readers defer delivery. At this bound reject the
+    // incoming frame for this reader, leaving its peers free to make progress.
+    // Set to zero to keep synchronous backpressure even with local peers.
+    uint32_t fanout_wait_capacity = DEFAULT_FANOUT_WAIT_CAPACITY;
 
     RoleAttributes Attributes() const {
         RoleAttributes attr;
