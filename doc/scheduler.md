@@ -1,6 +1,12 @@
-# Scheduler 的早期设计笔记
+# Classic 调度器与早期 CyberRT 设计笔记
 
-> 本文保留早期 CyberRT 调度器的设计分析和代码片段。CMW 当前的 Classic 实现由同组工作线程共享一个上下文，按就绪队列和定时器调度。配置、唤醒流程与实测数据见 [Classic 调度器优化与实测](classic_scheduler.md)。
+## CMW 当前的调度方式
+
+[SchedulerClassic](../scheduler/policy/scheduler_classic.cpp) 在组内轮转分配新协程，优先选择空闲工作线程。每个工作线程都有独立的 [ClassicContext](../scheduler/policy/classic_context.cpp)，负责自己的优先级就绪队列和定时器。协程交给 Classic 后，无论主动让出、收到数据通知还是定时唤醒，都由原工作线程恢复。
+
+优先级只在各线程的就绪队列内生效，同优先级按就绪顺序执行。同步阻塞的回调会延迟同线程上的其他任务。配置示例见 [README 的协程调度说明](../README.md#协程如何调度)，同线程恢复行为见[回归测试](../tests/classic_resume_test.cpp)。
+
+> 以下各节保留早期 CyberRT 的设计分析和代码片段。CMW 目前仅实现 Classic 策略，文中的 Choreography 和旧版队列结构仅供参考。
 
 ## 1.代码框架
 

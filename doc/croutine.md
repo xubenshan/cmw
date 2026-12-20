@@ -14,7 +14,7 @@
 
 ## 2. CMW的协程实现
 
-在`croutine`文件夹下，总共6个文件
+[croutine 目录](../croutine/)包含协程实现和两套上下文切换汇编。下文以 [x86-64](../croutine/swap_x86_64.S) 为例说明换栈过程，[AArch64](../croutine/swap_aarch64.S) 使用不同的寄存器及栈布局。早期截图仅用于说明原理。
 
 ![image-20241106162648373](image/image-20241106162648373.png)
 
@@ -30,19 +30,14 @@ constexpr size_t REGISTERS_SIZE = 160;
 constexpr size_t REGISTERS_SIZE = 56;
 #endif
 
+static_assert(STACK_SIZE % 16 == 0, "Coroutine stack size must preserve alignment");
 struct RoutineContext {
-  char stack[STACK_SIZE];
+  alignas(16) char stack[STACK_SIZE];
   char* sp = nullptr;
-#if defined __aarch64__
-} __attribute__((aligned(16)));
-#else
 };
-#endif
 ```
 
-- `RoutineContext`为协程运行依赖的上下文，stack标识的是该协程任务依赖的运行栈
-- sp标志着当前执行到的栈顶，通过sp可以在切换回协程后，找到上一次程序执行到的地方
-- 每个协程都需要有这样一个上下文空间
+每个协程拥有一个 [RoutineContext](../croutine/croutine_context.h)。`stack` 提供 2 MiB 的运行栈，`sp` 保存切换时的栈指针。x86-64 和 AArch64 都使用 `alignas(16)`，确保对象池中连续分配的每个栈都从 16 字节边界开始。[对象池回归测试](../tests/context_pool_test.cpp)同时借出两个相邻槽位，检查两个栈的末端地址是否都按 16 字节对齐。
 
 ### 2.2 构建协程
 
@@ -58,11 +53,11 @@ static thread_local char *main_stack_;
 
 ![image-20241106163005839](image/image-20241106163005839.png)
 
-- 在`CRoutine`的构造函数中，会根据配置的component的数量去构建一个`RoutineContext`的对象池，然后从对象池中拿到一个`RoutineContext`用于代表一个协程，然后调用`MakeContext`函数来初始化协程的上下文，构造函数的入口参数为一个`std::function`
+- 首次构造 [CRoutine](../croutine/croutine.cpp) 时，框架根据组件数和 `routine_num` 初始化上下文池，容量至少为 1。后续协程优先从池中借用上下文，池耗尽时单独分配。
 
 ![image-20241106163616073](image/image-20241106163616073.png)
 
-- 在`MakeContext`函数里干的事情可以通过下面的图来表示，首先会计算出`sp`的位置为从`栈底-2*sizeof(void*)-REGISTERS_SIZE`，然后将56字节的数据初始化为0，然后填入`f1`和`arg`，
+- [MakeContext](../croutine/croutine_context.cpp) 从栈末端预留 `2 * sizeof(void*) + REGISTERS_SIZE` 字节，清零寄存器保存区，再写入入口函数 `f1` 和参数 `arg`。寄存器保存区在 x86-64 上为 56 字节，在 AArch64 上为 160 字节。
 
 <img src="image/image-20241106211202676.png" alt="image-20241106211202676" style="zoom:50%;" />
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(cmw VERSION 0.1.0 LANGUAGES CXX ASM)
+project(cmw VERSION 0.1.1 LANGUAGES CXX ASM)
 
 option(CMW_BUILD_EXAMPLES "Build the legacy example programs" OFF)
 option(CMW_BUILD_BENCHMARKS "Build local performance benchmarks" ON)

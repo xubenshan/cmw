@@ -478,9 +478,11 @@ void RunAsyncExample() {
 
 ## 测试与性能评估
 
+**[v0.1.1](https://github.com/xubenshan/cmw/tree/v0.1.1)** 修复了 x86-64 协程栈对齐问题。AArch64 本机和 [x86-64 GitHub Actions](https://github.com/xubenshan/cmw/actions/runs/50651915403) 的 Release 构建均通过全部 68 项测试。
+
 | 要回答的问题 | 测量范围 | 报告与复测 |
 | --- | --- | --- |
-| v0.1.0 修复了哪些问题，通信延迟有何变化？ | 6 项专项回归、Release 全量测试、1 KiB 和 4 MiB 跨进程对照 | [稳定性回归与性能复测](doc/stability_regression.md) |
+| 并发与通信问题修复后，延迟有何变化？ | 6 项专项回归、Release 全量测试、1 KiB 和 4 MiB 跨进程对照 | [稳定性回归与性能复测](doc/stability_regression.md) |
 | 三种通信方式经过完整 Node 后，哪种更适合图像或控制消息？ | 跨进程发布、传输、订阅排队、协程调度和回调校验 | [三种模式对照](doc/node_benchmark.md) · [复测命令](#测量-node-端到端性能) |
 | 队列满了会丢哪一帧？ | 四种溢出策略、回调序号与队列计数 | [队列实验](doc/node_queue.md) · [策略配置](#选择队列溢出策略) |
 | 工作线程数量如何影响 CPU 占用和延迟？ | 空闲、定时唤醒与两种消息负载 | [Classic 对照](doc/classic_scheduler.md) · [复测命令](#测量-classic-调度开销) |

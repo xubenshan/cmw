@@ -1,6 +1,6 @@
 # v0.1.0 稳定性回归与 Node 性能复测
 
-> 本报告的 68 项测试和性能数据来自 AArch64。原始 `v0.1.0` 标签在 [x86-64 的 GitHub Actions 测试](https://github.com/xubenshan/cmw/actions/runs/50646775020)中有 13 项因协程栈未对齐而崩溃。x86-64 请使用包含[协程栈对齐修复](../croutine/croutine_context.h)的后续版本。
+> 本报告保留 v0.1.0 的 AArch64 测试和性能数据。提交 `2b3e0f0` 在 [x86-64 的 GitHub Actions 测试](https://github.com/xubenshan/cmw/actions/runs/50646775020)中有 13 项因协程栈未对齐而崩溃。v0.1.1 已[统一两种架构的栈对齐方式](../croutine/croutine_context.h)，[x86-64 回归测试](https://github.com/xubenshan/cmw/actions/runs/50651915403)全部 68 项通过。
 
 本轮处理了三个并发问题和三个功能问题。对照程序分别来自修复前的 `73e0dc5` 和完成六项修复的 `fdfcd83`。两版均使用 2 个 Classic 工作线程、深度为 32 的订阅队列和相同的传输配置，通过完整 Node 链路测量修复对交付和延迟的影响。
 
