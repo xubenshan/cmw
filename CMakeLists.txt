@@ -114,7 +114,8 @@ if(BUILD_TESTING)
     add_test(NAME classic_scheduler COMMAND cmw_test_classic)
     add_test(NAME classic_idle_shutdown COMMAND cmw_test_classic --idle)
     add_test(NAME classic_groups COMMAND cmw_test_classic --groups)
-    set_tests_properties(classic_groups PROPERTIES
+    add_test(NAME classic_policy_fallback COMMAND cmw_test_classic --fallback)
+    set_tests_properties(classic_groups classic_policy_fallback PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/classic" TIMEOUT 20 RUN_SERIAL TRUE)
     set_tests_properties(classic_scheduler classic_idle_shutdown PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 20 RUN_SERIAL TRUE)

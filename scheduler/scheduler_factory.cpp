@@ -46,17 +46,13 @@ Scheduler* Instance() {
                     << " found, use default.";
                 }
             }
-            //new一个 Scheduler
-            if(!policy.compare("classic")){
-                obj = new SchedulerClassic();
-                AINFO << "new SchedulerClassic() ";
-            } else if (!policy.compare("choreography")){
-
-            } else {
-                AWARN << "Invalid scheduler policy: " << policy;
-                obj = new SchedulerClassic();
+            // Classic is the only implemented policy. Never publish an empty
+            // scheduler for a recognized but unsupported configuration.
+            if (!policy.empty() && policy != "classic") {
+                AWARN << "Unsupported scheduler policy: " << policy << ", using classic.";
             }
-            //将新建的 Scheduler 存到 instance 指针中
+            obj = new SchedulerClassic();
+            AINFO << "new SchedulerClassic()";
             instance.store(obj, std::memory_order_release);
         }
     }

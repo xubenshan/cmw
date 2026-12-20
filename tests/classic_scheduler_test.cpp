@@ -286,6 +286,7 @@ int main(int argc, char** argv) {
     if (!hnu::cmw::Init("cmw_classic_scheduler_test")) return 1;
     const std::string mode = argc == 2 ? argv[1] : "";
     if (mode == "--groups") GlobalData::Instance()->SetProcessGroup("classic_test");
+    if (mode == "--fallback") GlobalData::Instance()->SetProcessGroup("fallback_test");
     auto* sched = hnu::cmw::scheduler::Instance();
     const bool ok = sched && (mode == "--idle" ||
         (mode == "--groups" ? GroupsAndPriorities(sched) : Run(sched)));

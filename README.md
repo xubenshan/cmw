@@ -407,7 +407,7 @@ std::cout << "received=" << stats.received << " dequeued=" << stats.dequeued
 
 Node 的 RTPS 任务名沿用 `节点名_话题名`。普通 SHM 和零拷贝 SHM 在末尾分别追加 `:shm`、`:shm_zero_copy`，以便在同一节点同时调度同名话题。
 
-自定义调度时，在首次创建调度器之前调用 `GlobalData::Instance()->SetProcessGroup(...)`，并在 `$CMW_PATH/conf/` 下放置同名的 `.conf` 文件。当前应选择 `classic` 策略，并配置至少一个有工作线程的任务组。调度器工厂会先在当前目录的 `conf/` 下查找策略，Classic 从 `$CMW_PATH/conf/` 读取任务组，注意避免两处存在内容不同的同名配置。
+自定义调度时，在首次创建调度器之前调用 `GlobalData::Instance()->SetProcessGroup(...)`，并在 `$CMW_PATH/conf/` 下放置同名的 `.conf` 文件。当前只实现了 `classic` 策略。策略未指定时默认使用 Classic，指定 `choreography` 等未支持的策略时会输出警告并回退到 Classic。调度器工厂会先在当前目录的 `conf/` 下查找策略，Classic 从 `$CMW_PATH/conf/` 读取任务组，注意避免两处存在内容不同的同名配置。
 
 [仿真配置](conf/robot_pipeline.conf)将三个任务放在同一组，分配一个使用 `SCHED_OTHER` 策略的工作线程。Classic 的协程优先级范围为 0 到 19，优先执行已就绪且数值较大的任务。
 
