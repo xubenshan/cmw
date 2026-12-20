@@ -251,6 +251,8 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 ### 在 Node 层统一配置
 
+`CMW_IP` 在进程首次加载全局配置时读取一次，RTPS 单播、拓扑发现和 SHM 的主机标识共用该地址。未设置时使用 `127.0.0.1`，显式指定回环地址也会保留。空字符串或无效 IPv4 地址会导致 `Init()` 失败。跨机通信时，请在各自进程启动前指定本机可达的 IPv4 地址。同机使用 SHM 的进程应统一设置，并在升级后一起重启，避免沿用旧版自动选择的网卡地址。
+
 在两端的 [`$CMW_PATH/conf/cmw.pb.conf`](conf/cmw.pb.conf) 中保留原来的 `scheduler_conf`，按需增加 `transport_conf`。下面的例子让控制指令默认走 RTPS，同机测距走普通 SHM，深度图走零拷贝 SHM。
 
 ```json

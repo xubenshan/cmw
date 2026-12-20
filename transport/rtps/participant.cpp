@@ -11,7 +11,8 @@
 #include <fastrtps/rtps/RTPSDomain.h>
 #include <fastrtps/rtps/attributes/RTPSParticipantAttributes.h>
 #include <fastrtps/rtps/participant/RTPSParticipant.h>
-#include <cmw/common/environment.h>
+#include <cmw/common/global_data.h>
+#include <cmw/common/log.h>
 
 namespace hnu    {
 namespace cmw   {
@@ -81,19 +82,11 @@ void Participant::CreateFastRtpsParticipant(
 
       loc.kind = LOCATOR_KIND_UDPv4;
 
-      // IP地址设置需要配置,通过环境变量设置
-      std::string ip_env("127.0.0.1");
-      const char* ip_val = ::getenv("CMW_IP");
-      if(ip_val != nullptr){
-        ip_env = ip_val;
-        if (ip_env.empty()) {
-          AERROR << "invalid CMW_IP (an empty string)";
-          return;
-        }
-      }
-      ADEBUG << "cmw ip: " << ip_env;
-
-      IPLocator::setIPv4(loc, ip_env);
+      const auto* global = common::GlobalData::Instance();
+      if (!global || !global->ConfigValid()) return;
+      const auto& ip = global->HostIp();
+      ADEBUG << "cmw ip: " << ip;
+      IPLocator::setIPv4(loc, ip);
 
       //单播配置
       PParam.defaultUnicastLocatorList.push_back(loc);

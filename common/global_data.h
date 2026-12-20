@@ -47,7 +47,7 @@ class GlobalData {
   static std::string GetTaskNameById(uint64_t id);
 
   private:
-    void InitHostInfo();
+    bool InitHostInfo();
     bool InitConfig();
 
     // global config

@@ -2,11 +2,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-#include <ifaddrs.h>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <cstdlib>
 #include <mutex>
-#include <netdb.h>
 #include <cmw/common/file.h>
 #include <cmw/common/util.h>
 #include <cmw/common/log.h>
@@ -41,8 +40,7 @@ std::string ProgramPath() {
 }  // namespace
 
 GlobalData::GlobalData() {
-    InitHostInfo();
-    config_valid_ = InitConfig();
+    config_valid_ = InitHostInfo() && InitConfig();
     porcess_id_ = getpid();
     const auto path = ProgramPath();
     process_group_ = (path.empty() ? "cmw_default" : GetFileName(path)) +
@@ -55,60 +53,25 @@ void GlobalData::SetComponentNums(const int component_nums) {
 
 int GlobalData::ComponentNums() const { return component_nums_; }
 
-void GlobalData::InitHostInfo() {
-    char host_name[1024];
-    gethostname(host_name , sizeof(host_name));
+bool GlobalData::InitHostInfo() {
+    char host_name[1024]{};
+    if (gethostname(host_name, sizeof(host_name) - 1) != 0) {
+        AERROR << "Cannot read the local host name.";
+        return false;
+    }
     host_name_ = host_name;
 
-    // 使用本地回环ip地址
-    host_ip_ = "127.0.0.1";
-
-    const char* ip_env = getenv("CMW_IP");
-    if(ip_env != nullptr)
-    {
-        std::string ip_env_str(ip_env);
-        //取IP前三个字符
-        std::string starts = ip_env_str.substr(0 , 3);
-        if(starts != "127"){
-            host_ip_ = ip_env_str;
-            return;
-        }
+    // One address for all participants, discovery metadata and SHM keys.
+    // Do not let NIC enumeration order change the identity of a local process.
+    const char* configured = std::getenv("CMW_IP");
+    const char* ip = configured ? configured : "127.0.0.1";
+    in_addr address{};
+    if (inet_pton(AF_INET, ip, &address) != 1) {
+        AERROR << "CMW_IP must be an IPv4 address, got '" << ip << "'.";
+        return false;
     }
-
-    ifaddrs* ifaddr = nullptr;
-    if(getifaddrs(&ifaddr) != 0)
-    {
-        AERROR << "getifaddrs failed, we will use 127.0.0.1 as host ip.";
-    }
-    //ifaddrs 是一个链表，遍历每个节点
-    for(ifaddrs* ifa = ifaddr; ifa ; ifa = ifa->ifa_next){
-
-        if(ifa->ifa_addr == nullptr){
-            continue;
-        }
-        int family = ifa->ifa_addr->sa_family;
-        if(family  != AF_INET){
-            continue;
-        }
-
-        //获取本机的IP地址
-        char addr[NI_MAXHOST] = {0};
-        if(getnameinfo(ifa->ifa_addr , sizeof(sockaddr_in) , addr , NI_MAXHOST , NULL , 
-                       0 , NI_NUMERICHOST) != 0){
-            continue;
-        }
-
-        std::string tmp_ip(addr);
-        std::string starts = tmp_ip.substr(0,3);
-        if(starts != "127"){
-            host_ip_ = tmp_ip;
-            break;
-        }
-    }
-
-    //free 掉链表
-    freeifaddrs(ifaddr);
-
+    host_ip_ = ip;
+    return true;
 }
 
 GlobalData::~GlobalData() {}

@@ -24,20 +24,24 @@ bool Write(const std::string& path, const std::string& contents) {
 }
 
 // Each process gets its own GlobalData singleton and initialization state.
-bool CheckInit(const std::string& root, bool valid, OptionalMode expected = RTPS) {
+bool CheckInit(const std::string& root, bool valid, OptionalMode expected = RTPS,
+               const char* address = nullptr) {
     const auto child = fork();
     if (child < 0) return false;
     if (!child) {
         if (chdir(root.c_str()) || setenv("CMW_PATH", root.c_str(), 1)) _exit(1);
+        if (address ? setenv("CMW_IP", address, 1) : unsetenv("CMW_IP")) _exit(1);
         const auto name = root + "/config_test";
         const bool initialized = hnu::cmw::Init(name.c_str());
         auto* data = GlobalData::Instance();
         bool ok = initialized == valid && hnu::cmw::OK() == valid &&
                   data && data->ConfigValid() == valid;
         if (ok && valid) {
-            // The launch directory is empty and Init's log name differs from the executable.
+            // The temporary launch directory has no proc/ and the log name differs
+            // from the executable. Address selection must not depend on NIC order.
             ok = data->ProcessGroup() == "cmw_test_node_config_" + std::to_string(getpid()) &&
-                 data->Config().transport_conf.Resolve("/other") == expected;
+                 data->Config().transport_conf.Resolve("/other") == expected &&
+                 data->HostIp() == (address ? address : "127.0.0.1");
             data->SetProcessGroup("custom_group");
             ok = ok && data->ProcessGroup() == "custom_group";
         }
@@ -54,7 +58,12 @@ bool CheckInit(const std::string& root, bool valid, OptionalMode expected = RTPS
 }
 
 bool TestConfig(const std::string& root, const std::string& path) {
-    if (!CheckInit(root, true)) return false;  // No cmw.pb.conf.
+    // No cmw.pb.conf yet. A non-local address here checks parsing only.
+    if (!CheckInit(root, true) || !CheckInit(root, true, RTPS, "127.0.0.1") ||
+        !CheckInit(root, true, RTPS, "127.0.0.2") ||
+        !CheckInit(root, true, RTPS, "192.0.2.123") ||
+        !CheckInit(root, false, RTPS, "") || !CheckInit(root, false, RTPS, "not-an-ip") ||
+        !CheckInit(root, false, RTPS, "255.0.0.300")) return false;
     CmwConfig config{};
     auto load = [&](const char* text) {
         return Write(path, text) && GetCmwConfFromFile(path, &config);
