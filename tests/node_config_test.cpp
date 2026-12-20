@@ -28,13 +28,19 @@ bool CheckInit(const std::string& root, bool valid, OptionalMode expected = RTPS
     const auto child = fork();
     if (child < 0) return false;
     if (!child) {
-        if (setenv("CMW_PATH", root.c_str(), 1) != 0) _exit(1);
+        if (chdir(root.c_str()) || setenv("CMW_PATH", root.c_str(), 1)) _exit(1);
         const auto name = root + "/config_test";
         const bool initialized = hnu::cmw::Init(name.c_str());
-        const auto* data = GlobalData::Instance();
+        auto* data = GlobalData::Instance();
         bool ok = initialized == valid && hnu::cmw::OK() == valid &&
                   data && data->ConfigValid() == valid;
-        if (ok && valid) ok = data->Config().transport_conf.Resolve("/other") == expected;
+        if (ok && valid) {
+            // The launch directory is empty and Init's log name differs from the executable.
+            ok = data->ProcessGroup() == "cmw_test_node_config_" + std::to_string(getpid()) &&
+                 data->Config().transport_conf.Resolve("/other") == expected;
+            data->SetProcessGroup("custom_group");
+            ok = ok && data->ProcessGroup() == "custom_group";
+        }
         if (ok && !valid) ok = !hnu::cmw::Init(name.c_str());
         if (initialized) hnu::cmw::Clear();
         _exit(ok ? 0 : 1);

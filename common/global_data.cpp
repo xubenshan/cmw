@@ -22,36 +22,31 @@ AtomicHashMap<uint64_t, std::string, 256> GlobalData::channel_id_map_;
 AtomicHashMap<uint64_t, std::string, 512> GlobalData::node_id_map_;
 AtomicHashMap<uint64_t, std::string, 256> GlobalData::task_id_map_;
 
-namespace{
-//返回当前执行的进程的路径
-const std::string& kEmptyString = "";
-std::string program_path(){
-    char path[4096];
-    auto len = readlink("proc/self/exe", path , sizeof(path) - 1);
-    if(len == -1 ){
-        return kEmptyString;
+namespace {
+
+std::string ProgramPath() {
+    // readlink does not append a terminator. Retry if the path filled the buffer.
+    std::string path(256, '\0');
+    for (;;) {
+        const auto len = readlink("/proc/self/exe", &path[0], path.size());
+        if (len < 0) return {};
+        if (static_cast<size_t>(len) < path.size()) {
+            path.resize(len);
+            return path;
+        }
+        path.resize(path.size() * 2);
     }
-
-    path[len] = '\0';
-
-    return std::string(path);
 }
-}
+
+}  // namespace
 
 GlobalData::GlobalData() {
     InitHostInfo();
     config_valid_ = InitConfig();
-    //获取进程ID
     porcess_id_ = getpid();
-
-    auto prog_path = program_path();
-
-    if(!prog_path.empty()){
-        process_group_ = GetFileName(prog_path) + "_" + std::to_string(porcess_id_);
-    }else{
-        process_group_ = "cmw_default_" + std::to_string(porcess_id_);
-    }
-
+    const auto path = ProgramPath();
+    process_group_ = (path.empty() ? "cmw_default" : GetFileName(path)) +
+                     "_" + std::to_string(porcess_id_);
 }
 
 void GlobalData::SetComponentNums(const int component_nums) {
