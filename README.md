@@ -1,44 +1,65 @@
-# 机器人通信中间件
+# 🤖 机器人通信中间件
 
-机器人通信中间件（CMW）是一个面向 Linux 机器人系统的 C++14 发布订阅框架。它参考了 CyberRT 的节点与协程设计，支持通过 Fast DDS 的实时发布订阅协议（RTPS）和共享内存（SHM）传递消息。感知、规划和控制模块按话题交换数据，框架负责发现通信端点、传输数据和调度订阅回调。
+**CMW** 是面向 Linux 机器人系统的 C++14 通信中间件，参考了 CyberRT 的节点与协程设计。感知、规划和控制模块通过话题交换数据，Classic 调度器按任务组和优先级安排订阅回调与异步任务的执行。
 
-仓库提供了一个可以直接运行的避障仿真。当模拟传感器报告前方 **0.6 米** 有障碍物时，感知模块标记障碍，规划模块将目标速度设为零，控制模块发出停车指令。你可以跟踪同一帧数据经过的四个话题，检查指令是否正确，并测量从采样到执行的延迟。
-
-[项目架构](#项目架构) · [快速开始](#快速开始) · [避障仿真](#避障仿真) · [发布与订阅](#发布与订阅) · [通信与调度配置](#通信与调度配置) · [测试与性能评估](#测试与性能评估) · [常见问题](#常见问题) · [源码导航](#源码导航)
+[🏗️ 项目架构](#项目架构) · [🚀 快速开始](#快速开始) · [避障仿真](#避障仿真) · [发布与订阅](#发布与订阅) · [⚙️ 通信与调度](#通信与调度配置) · [📊 测试与性能](#测试与性能评估) · [常见问题](#常见问题) · [源码导航](#源码导航)
 
 ## 项目架构
 
-![左列为 Node 发布订阅与协程调度，中列为直接使用 Transport 的 RTPS 或共享内存传输，右列为独立的拓扑发现流程](doc/image/cmw-architecture.svg)
+应用可以通过 `Node` 管理发布和订阅，也可以像图中的[避障仿真](#避障仿真)一样直接使用 `Transport`。跨机通信使用 RTPS，同机还可选择普通共享内存（SHM）或零拷贝 SHM。
 
-图中每列从上往下读。左列的 `Node` 使用中列的 `Transport` 传递业务消息，右列的拓扑管理器独立维护节点和话题的关系。
+[![CMW 整体架构。上方展示从传感器到模拟底盘的避障流程。下方展示节点接口、三种传输方式、消息分发、订阅队列、数据访问与融合、Classic 协程调度、异步任务、配置与拓扑发现。](doc/image/cmw-architecture.svg)](doc/image/cmw-architecture.svg)
 
-| 入口 | 适用场景 | 框架负责的工作 | 运行示例 |
-| --- | --- | --- | --- |
-| `Node` | 编写传感器节点、规划模块等业务代码 | 统一配置 RTPS、普通 SHM 或零拷贝 SHM，在协程中执行订阅回调 | [双订阅者测试](tests/node_test.cpp) |
-| `Transport` | 显式选择传输方式、测量通信开销或自行组织处理流程 | 创建发送端和接收端，通过 RTPS 或共享内存传输，触发接收回调 | [跨进程通信测试](tests/transport_process_test.cpp)、[避障仿真](demo/robot_pipeline.cpp) |
-| `TopologyManager` | 查询某个话题由谁发布、有哪些订阅者 | 通过独立的 RTPS 通道同步节点与端点的加入和离开事件 | [拓扑发现测试](tests/topology_test.cpp) |
+<details>
+<summary><strong>一条消息如何到达订阅回调？</strong></summary>
 
-### 一条消息如何到达订阅回调
+以测距节点发布 `/demo/range_mm` 为例，收发双方需要为这个话题选择相同的传输方式。[Node](node/node.h) 创建端点时，[NodeChannelImpl](node/node_channel_impl.h) 优先使用端点显式指定的模式，其次查找话题配置，最后使用进程默认值。选定模式后，[Transport](transport/transport.h) 创建对应的收发端。
 
-以默认 RTPS 模式下一个节点发布测距数据、另一个节点订阅为例。
+| 通信方式 | 发布端 | 接收端 |
+| --- | --- | --- |
+| RTPS | [RtpsTransmitter](transport/transmitter/rtps_transmitter.h) 用 `DataStream` 编码，通过 Fast DDS 写出 | [RtpsDispatcher](transport/dispatcher/rtps_dispatcher.h) 解码后，接收回调通过 [DataDispatcher](data/data_dispatcher.h) 按通道分发 |
+| 普通 SHM | [ShmTransmitter](transport/transmitter/shm_transmitter.h) 将编码后的字节写入 [ShmQueue](transport/shm/shm_queue.cpp) | [ShmDispatcher](transport/dispatcher/shm_dispatcher.cpp) 的通道工作线程取帧并解码，接收回调直接入队 |
+| 零拷贝 SHM | 发布者通过 [WritableLoan](transport/shm/zero_copy.h) 在共享块内构造数据并提交 | 订阅队列保存只读借用 `ReadableLoan` 的智能指针，无需复制整帧 |
 
-1. **创建端点。** `CreateNode` 注册节点。发布者和订阅者按话题名建立端点，`RoleAttributes` 记录节点、进程、通道 ID 和服务质量（QoS）等信息。
-2. **发布消息。** `Publisher::Publish` 在调用线程把消息交给 `Transmitter`。默认的 RTPS 发送端使用 `DataStream` 序列化消息，再通过 Fast DDS 写出。
-3. **按话题分发。** 接收端的 `RtpsDispatcher` 根据通道找到对应的 `Receiver`。同一进程中，话题和消息类型相同、QoS 兼容的订阅者可以复用底层接收端。
-4. **唤醒订阅任务。** `DataDispatcher` 将消息交给各订阅者独立的 [PendingQueue](data/pending_queue.h)。队列从空变为非空时通知调度器，队列长度和溢出策略由订阅者指定。
-5. **执行回调。** Classic 调度器选择就绪协程，从待处理队列取出消息。`Subscriber` 先把消息存入本地历史缓存 `Blocker`，再执行用户传入的回调。
+如果控制节点和记录节点都订阅测距话题，它们各有一个 [PendingQueue](data/pending_queue.h)。控制节点可用 `KEEP_LATEST` 只保留最新距离，记录节点可用 `BLOCK` 等待空位。具体行为见[队列策略与丢弃统计](#选择队列溢出策略)。
 
-切换到普通 SHM 后，通道工作线程负责解码，再把消息放入各订阅独立的有界队列。零拷贝 SHM 使用相同的调度流程，队列仅传递只读借用的智能指针。两种 SHM 都由订阅协程执行用户回调，具体用法见[统一配置](#在-node-层统一配置)。
+队列从空变为非空时通知 [Classic 调度器](scheduler/policy/scheduler_classic.cpp)。[订阅协程](croutine/croutine_factory.h)取出消息，按历史深度更新 [Blocker](blocker/blocker.h)，再执行用户回调。每处理一帧，协程主动让出执行权。
 
-直接使用 `Transport` 时，流程可以在第 3 步的接收回调结束。需要异步处理时，调用方可以像避障仿真那样，把接收回调与 `DataDispatcher`、协程任务连接起来。
+</details>
 
-### 拓扑发现与消息交付
+<details>
+<summary><strong>接收线程、订阅协程和异步任务如何分工？</strong></summary>
 
-`NodeManager` 维护节点信息，`ChannelManager` 维护发布者、订阅者及其连接关系。端点加入或离开时，管理器通过独立的 RTPS 参与者同步 `JOIN`、`LEAVE` 事件。业务消息直接经过传输层，拓扑管理器不转发消息内容。
+| 执行位置 | 工作内容 |
+| --- | --- |
+| 发布线程 | 调用 `Publish()`，或先 `Loan()` 再提交。写端历史窗口或共享块耗尽时可能需要等待 |
+| Fast DDS 监听回调 | 接收并分发 RTPS 消息。进程内同话题、同消息类型且 QoS 兼容的订阅可以[复用接收端](node/subscriber_base.h) |
+| SHM 轮询线程与通道工作线程 | 轮询线程检查进度，通道工作线程负责取帧和投递。不同通道可以并行 |
+| Classic 工作线程 | [ClassicContext](scheduler/policy/classic_context.cpp) 维护就绪队列和定时器，[Processor](scheduler/processor.cpp) 恢复选中的协程。单个订阅的回调串行执行 |
+| Async 工作协程 | [TaskManager](task/task_manager.cpp) 使用独立任务队列，与订阅协程共用 Classic 调度资源，结果或异常通过 `future` 返回 |
 
-启动时要区分三个状态。`HasSubscriber()` 表示拓扑中已有订阅者，`Publish()` 返回成功表示本次发送调用成功，只有订阅回调收到对应的消息才能确认应用已收到数据。DDS 端点匹配需要时间，因此[节点测试](tests/node_test.cpp)会先发探测帧，等两个订阅者都收到后再校验正式序号。
+**直连 Transport 时**，应用自行安排接收回调。在[避障仿真](demo/robot_pipeline.cpp)中，感知、规划和控制各有一个输入话题。接收回调通过 `DataDispatcher` 将消息写入 [ChannelBuffer](data/channel_buffer.h)，[DataNotifier](data/data_notifier.h) 通知调度器唤醒对应协程，协程再通过 [DataVisitor](data/data_visitor.h) 取数。模拟底盘直接在接收回调中执行速度指令。
+
+**多路输入**可使用 [AllLatest](data/all_latest.h) 组合。第一路消息到达时，框架取其余各路的最新值。如果有一路尚未收到数据，本次就不生成组合结果。
+
+</details>
+
+<details>
+<summary><strong>进程如何启动、发现节点和退出？</strong></summary>
+
+CMW 以静态库链接到应用进程，无需独立的消息代理。一个进程可以创建多个节点，同一节点也可以同时发布和订阅。
+
+1. **启动。** [Init()](init.cpp) 初始化日志，通过 [GlobalData](common/global_data.cpp) 加载[全局配置](conf/cmw.pb.conf)。传输、发现和调度模块按需创建。
+2. **发现。** [TopologyManager](discovery/topology_manager.h) 通过独立的 RTPS 参与者同步加入和离开事件。[NodeManager](discovery/specific_manager/node_manager.cpp) 管理节点，[ChannelManager](discovery/specific_manager/channel_manager.cpp) 管理话题与端点关系。即使业务数据走 SHM，发现事件仍走 RTPS。
+3. **退出。** 停止发布、释放借用并销毁端点后，从外部线程调用 `Clear()`，依次清理异步任务、调度器、拓扑管理器、分发器和传输层。
+
+排查首帧漏收时，注意区分 `HasSubscriber()` 查到订阅者、`Publish()` 写入成功和订阅回调实际收到消息这三个阶段。[跨进程测试](tests/node_transport_process_test.cpp)会分别验证发现与交付。
+
+</details>
 
 ## 快速开始
+
+第一次运行建议先跑 [`cmw_robot_pipeline`](demo/robot_pipeline.cpp)。它会模拟 50 帧测距数据，经过感知、规划和控制后，检查机器人能否在 10 次遇到障碍物时停车。整个过程只需一个进程，可以在没有机器人硬件的环境中运行。
 
 项目使用 CMake 3.16 及以上版本、支持 C++14 的编译器、Fast DDS、Fast CDR、foonathan_memory 和 UUID 开发库。协程上下文切换提供 x86-64 与 AArch64 两套汇编实现。以下命令面向 Ubuntu 24.04，批量基准和部分测试还需要 Python 3。
 
@@ -101,7 +122,9 @@ priorities=4,8,12
 
 ## 避障仿真
 
-[仿真程序](demo/robot_pipeline.cpp)在一个进程内模拟传感器、感知、规划、控制和底盘。四个话题均显式使用 RTPS，运行时会在下表的话题名后追加 `/<进程号>`，以区分不同运行实例。
+当模拟传感器检测到前方 **0.6 米** 有障碍物时，感知模块标记障碍，规划模块将目标速度设为零，控制模块发出停车指令。
+
+[仿真程序](demo/robot_pipeline.cpp)在单进程内通过 `Transport` 直接创建四组 RTPS 收发端。运行时会在下表的话题名后追加 `/<进程号>`，以区分不同运行实例。
 
 | 话题 | 消息类型 | 发送方 → 接收方 | 这一帧发生了什么 |
 | --- | --- | --- | --- |
@@ -214,11 +237,15 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 ## 通信与调度配置
 
+- **通信方式**　[选型](#如何选择传输方式) · [Node 配置](#在-node-层统一配置) · [零拷贝示例](#如何使用-shm-零拷贝) · [共享内存背压](#共享内存的交付与背压)
+- **消息积压**　[QoS 与订阅队列](#qos-与订阅队列) · [溢出策略与统计](#选择队列溢出策略)
+- **任务执行**　[协程调度](#协程如何调度) · [CPU 绑定](#classic-工作线程的-cpu-绑定与调度策略) · [异步任务](#异步任务队列与过载处理)
+
 ### 如何选择传输方式
 
 | 方式 | 适用范围 | 传输过程 | 使用要点 |
 | --- | --- | --- | --- |
-| RTPS | 同进程、同机跨进程、网络可达的跨机通信 | 使用 Fast DDS 的 RTPS 接口，通过写端与读端收发序列化数据 | `Node` 默认使用此路径。跨机运行时设置 `CMW_IP` 并确认双方可以完成发现 |
+| RTPS | 同进程、同机跨进程、网络可达的跨机通信 | 使用 Fast DDS 的实时发布订阅协议（RTPS）收发序列化数据 | `Node` 默认使用此路径。跨机运行时设置 `CMW_IP` 并确认双方可以完成发现 |
 | SHM | 同一台主机上可以共享内存段的进程 | 每个通道使用有界环形队列。发送端按序发布，各接收进程独立记录读取进度 | 两端选择 `SHM`，保留原有可序列化消息和发布订阅接口 |
 | SHM 零拷贝 | 同机图像、点云、固定布局传感器数据 | 发布者在共享块中直接填充载荷，订阅者借用同一块只读访问 | 通过 Node 借用接口或底层 Transport 借用接口使用，详见[零拷贝图像示例](doc/shm_zero_copy.md) |
 
@@ -305,9 +332,9 @@ if (!pub->Publish(std::move(loan))) return false;
 
 ### 共享内存的交付与背压
 
-**不同 SHM 通道的回调可以并行。** 每个接收进程有一个轮询线程，只检查各通道的发布进度并通知工作线程。每个活跃的「传输模式、通道 ID」组合有一个独立工作线程，负责取帧、解码和调用订阅者。图像和控制消息使用不同的话题时，耗时的图像回调不会占用控制通道的工作线程。两个回调如果访问同一份业务状态，应用需自行同步。
+**不同 SHM 通道的回调可以并行。** 每个接收进程有一个轮询线程，只检查各通道的发布进度并通知工作线程。每个活跃的「传输模式、通道 ID」组合有一个独立工作线程，负责取帧并调用底层接收回调。普通 SHM 还需要解码，零拷贝 SHM 直接传递只读借用。图像和控制消息使用不同的话题时，耗时的图像回调不会占用控制通道的工作线程。两个回调如果访问同一份业务状态，应用需自行同步。
 
-直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程将消息交给各自的待处理队列。同进程同话题存在多个同模式订阅时，默认由各个 `BLOCK` 订阅分别暂存等待入队的消息。调度组有空闲工作线程时，其他订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
+直接使用 `Transport` 时，同一模式、同一通道的本地订阅者共用一个读取位置，按发布顺序逐帧串行处理。一个慢回调会推迟同通道后续回调。通过 `Node` 订阅时，通道线程将消息交给各自的待处理队列，由 Classic 工作线程执行用户回调。同进程同话题存在多个同模式订阅时，默认由各个 `BLOCK` 订阅分别暂存等待入队的消息。调度组有空闲工作线程时，其他订阅协程可以继续执行。普通 SHM 在将消息和元数据复制到本地后推进读取位置。零拷贝允许先归还后到的消息，读取位置只跨过连续归还的块。晚加入的订阅者从注册后的新消息开始接收。
 
 队列已满或扩容需要等待读端时，写端的等待预算为 1 秒。超时后普通 SHM 的 `Transmit()` 返回 `false`，零拷贝的 `Loan()` 返回空借用，之前已发布的消息继续保留。业务程序需要检查返回值，结合消息时效决定重试、降频或丢弃新帧。发送成功只说明写端接受了消息，回调可能尚未执行。没有订阅者时不保留历史。
 
@@ -325,7 +352,7 @@ if (!pub->Publish(std::move(loan))) return false;
 | `durability` | `VOLATILE` 不为晚加入者回放历史。`TRANSIENT_LOCAL` 可在写端存活期间回放保留的样本 | `VOLATILE` 写端可在所有读端确认后释放样本。回放历史状态时，应检查数据是否仍然有效 |
 | `history` 与 `depth` | `KEEP_LAST` 按深度保留最近的样本，`KEEP_ALL` 不按深度淘汰样本 | 高频、大载荷话题应估算内存占用。普通消息的本地 `Blocker` 也使用 `depth` 初始化历史容量，零拷贝历史默认关闭 |
 | `pending_queue_size` | 控制订阅协程尚未处理的消息队列 | 必须大于 0，默认 1。增大队列可能增加排队延迟 |
-| `overflow_policy` | 指定订阅队列的溢出行为 | 默认 `DROP_OLDEST`。要求逐帧处理时可选 `BLOCK` |
+| `overflow_policy` | 指定订阅队列的溢出行为 | 默认 `DROP_OLDEST`。希望减少跳帧时可选 `BLOCK`，并监测超时和过载 |
 | `block_timeout_ms` | `BLOCK` 等待空位的单帧预算 | 默认 100 ms。0 表示等到有空位或订阅、进程关闭 |
 | `fanout_wait_capacity` | 多个本地订阅共享接收路径时，每个 `BLOCK` 订阅额外允许等待的帧数 | 默认 8。设为 0 时恢复同步等待，慢订阅可能阻塞同话题的其他订阅 |
 | `msg_size` | 提供 RTPS 初始缓存大小提示 | 写入时按实际序列化长度申请空间，较大的消息可以扩容 |
@@ -445,6 +472,15 @@ void RunAsyncExample() {
 
 ## 测试与性能评估
 
+| 要回答的问题 | 测量范围 | 报告与复测 |
+| --- | --- | --- |
+| 三种通信方式经过完整 Node 后，哪种更适合图像或控制消息？ | 跨进程发布、传输、订阅排队、协程调度和回调校验 | [三种模式对照](doc/node_benchmark.md) · [复测命令](#测量-node-端到端性能) |
+| 队列满了会丢哪一帧？ | 四种溢出策略、回调序号与队列计数 | [队列实验](doc/node_queue.md) · [策略配置](#选择队列溢出策略) |
+| 工作线程数量如何影响 CPU 占用和延迟？ | 空闲、定时唤醒与两种消息负载 | [Classic 对照](doc/classic_scheduler.md) · [复测命令](#测量-classic-调度开销) |
+| 去掉 Node 队列与协程调度后，传输本身耗时多少？ | 从底层发送到接收回调，包含 SHM 混合负载和大消息测试 | [传输实验](doc/transport_benchmark.md) · [复测命令](#测量传输性能) |
+
+各报告中的数据对应实验当时的版本与配置。比较延迟前请先核对交付率、消息大小、队列深度与工作线程数。[原始数据与汇总表](doc/results/)可用于复核。
+
 ### 运行回归测试
 
 ```bash
@@ -551,14 +587,22 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' --output-o
 
 ## 源码导航
 
-阅读代码时，可以从 [`tests/node_test.cpp`](tests/node_test.cpp) 的 `CheckNodeDelivery()` 跟踪一次发布与订阅，再对照 [`demo/robot_pipeline.cpp`](demo/robot_pipeline.cpp) 的 `Stage` 和 `RunPipeline()`，查看如何把传输、数据分发和协程调度组合起来。
+想跟踪一次真实调用，可以从 [Node 双订阅者测试](tests/node_test.cpp) 的 `CheckNodeDelivery()` 开始，在 `Publisher::Publish`、`PendingQueue::Push`、`PendingQueue::TryFetch` 和用户回调处设置断点。对照当前线程和帧号，能看出消息何时从接收线程交给调度线程。
 
-| 模块 | 关键源码 | 相关文档 |
+| 想了解的问题 | 关键实现 | 验证或扩展阅读 |
 | --- | --- | --- |
-| 生命周期与节点 | [初始化与清理](init.cpp)、[Node](node/node.h)、[Publisher](node/publisher.h)、[Subscriber](node/subscriber.h) | [节点交付测试](tests/node_test.cpp) |
-| 拓扑发现 | [TopologyManager](discovery/topology_manager.h)、[ChannelManager](discovery/specific_manager/channel_manager.cpp) | [拓扑管理](doc/topology.md) |
-| 消息编码 | [DataStream](serialize/data_stream.h)、[Serializable](serialize/serializable.h) | [序列化设计](doc/serialize.md) |
-| 传输与分发 | [Transport](transport/transport.h)、[RTPS 写端](transport/rtps/serialized_writer.cpp)、[共享内存队列](transport/shm/shm_queue.cpp) | [传输层](doc/transport.md)、[Fast RTPS](doc/fastrtps.md) |
-| 数据缓存 | [DataDispatcher](data/data_dispatcher.h)、[DataVisitor](data/data_visitor.h)、[Blocker](blocker/blocker.h) | [订阅端接收与分发](node/subscriber_base.h) |
-| 任务调度 | [Classic 调度策略](scheduler/policy/scheduler_classic.cpp)、[CRoutine](croutine/croutine.cpp) | [Classic 调度器](doc/classic_scheduler.md)、[协程](doc/croutine.md)、[早期设计笔记](doc/scheduler.md) |
-| 测试与基准 | [测试用例](tests/)、[传输基准](benchmark/transport_benchmark.cpp)、[批量脚本](benchmark/run_transport_matrix.py) | [指标定义和实验方法](doc/transport_benchmark.md) |
+| 进程如何启动、加载配置 | [Init / Clear](init.cpp) · [GlobalData](common/global_data.cpp) · [配置解析](config/conf_parse.cpp) | [全局配置](conf/cmw.pb.conf) · [配置测试](tests/node_config_test.cpp) |
+| 节点如何选择通信方式 | [Node](node/node.h) · [模式解析](node/transport_mode.h) · [Publisher](node/publisher.h) · [Subscriber](node/subscriber.h) | [三种模式共存](tests/node_transport_test.cpp) |
+| 如何发现节点和话题 | [TopologyManager](discovery/topology_manager.h) · [ChannelManager](discovery/specific_manager/channel_manager.cpp) · [拓扑图](discovery/container/graph.cpp) | [拓扑测试](tests/topology_test.cpp) · [设计说明](doc/topology.md) |
+| 消息怎样编码和解码 | [DataStream](serialize/data_stream.h) · [Serializable](serialize/serializable.h) | [序列化测试](tests/data_stream_test.cpp) · [设计说明](doc/serialize.md) |
+| RTPS 如何保留待确认的分片数据 | [Transport](transport/transport.h) · [可靠写端](transport/rtps/serialized_writer.cpp) · [接收分发](transport/dispatcher/rtps_dispatcher.cpp) | [RTPS 行为测试](tests/rtps_behavior_test.cpp) · [大消息与背压](#大消息传输与背压) |
+| SHM 何时能复用数据块 | [共享队列](transport/shm/shm_queue.cpp) · [借用与归还](transport/shm/zero_copy.cpp) · [通道分发](transport/dispatcher/shm_dispatcher.cpp) | [跨进程零拷贝测试](tests/shm_zero_copy_process_test.cpp) · [借用接口](doc/shm_zero_copy.md) |
+| 如何隔离快慢订阅者 | [接收端复用](node/subscriber_base.h) · [待处理队列](data/pending_queue.h) · [历史缓存](blocker/blocker.h) | [多订阅测试](tests/node_fanout_test.cpp) · [队列策略实验](doc/node_queue.md) |
+| 如何从一个或多个输入取数 | [DataDispatcher](data/data_dispatcher.h) · [DataVisitor](data/data_visitor.h) · [AllLatest](data/all_latest.h) | [仿真中的单路取数](demo/robot_pipeline.cpp)。多路组合由首路触发，取其余输入的最新值 |
+| 谁负责选择和恢复协程 | [Classic](scheduler/policy/scheduler_classic.cpp) · [调度上下文](scheduler/policy/classic_context.cpp) · [CRoutine](croutine/croutine.cpp) · [CPU 绑定](scheduler/common/pin_thread.cpp) | [调度测试](tests/classic_scheduler_test.cpp) · [调度性能](doc/classic_scheduler.md) |
+| 异步任务如何排队和退出 | [Async 接口](task/task.h) · [TaskManager](task/task_manager.cpp) | [任务队列测试](tests/async_queue_test.cpp) |
+| 如何复现性能实验 | [Node 基准](benchmark/node_benchmark.cpp) · [传输基准](benchmark/transport_benchmark.cpp) · [批量脚本](benchmark/compare_node.py) | [实验原始数据](doc/results/) · [指标定义](doc/transport_benchmark.md) |
+
+**基础设施与扩展。** [base](base/) 提供并发容器、锁和对象池，[time](time/) 与 [log](log/) 提供时间和日志工具。[class_loader](class_loader/) 提供动态库加载工具。[component](component/) 中的组件接口尚未接入默认运行流程。[event](event/) 的性能事件记录默认关闭，[sysmo](sysmo/) 的调度巡检也需要单独启用。
+
+[↑ 返回项目架构](#项目架构)
