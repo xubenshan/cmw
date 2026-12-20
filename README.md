@@ -1,8 +1,8 @@
 # 🤖 机器人通信中间件
 
-**CMW** 是面向 Linux 机器人系统的 C++14 通信中间件，参考了 CyberRT 的节点与协程设计。感知、规划和控制模块通过话题交换数据，Classic 调度器按任务组和优先级安排订阅回调与异步任务的执行。
+**CMW** 是面向 Linux 机器人系统的通信中间件项目，参考了 CyberRT 的节点与协程设计。感知、规划和控制模块通过话题交换数据，Classic 调度器按任务组和优先级安排订阅回调与异步任务的执行。
 
-[🏗️ 项目架构](#项目架构) · [🚀 快速开始](#快速开始) · [避障仿真](#避障仿真) · [发布与订阅](#发布与订阅) · [⚙️ 通信与调度](#通信与调度配置) · [📊 测试与性能](#测试与性能评估) · [常见问题](#常见问题) · [源码导航](#源码导航)
+[🏗️ 项目架构](#项目架构) · [消息传输流程](#消息传输流程) · [🚀 快速开始](#快速开始) · [避障仿真](#避障仿真) · [发布与订阅](#发布与订阅) · [⚙️ 通信与调度](#通信与调度配置) · [📊 测试与性能](#测试与性能评估) · [常见问题](#常见问题) · [源码导航](#源码导航)
 
 ## 项目架构
 
@@ -10,20 +10,30 @@
 
 [![CMW 整体架构。上方展示从传感器到模拟底盘的避障流程。下方展示节点接口、三种传输方式、消息分发、订阅队列、数据访问与融合、Classic 协程调度、异步任务、配置与拓扑发现。](doc/image/cmw-architecture.svg)](doc/image/cmw-architecture.svg)
 
-<details>
-<summary><strong>一条消息如何到达订阅回调？</strong></summary>
+## 消息传输流程
 
-以测距节点发布 `/demo/range_mm` 为例，收发双方需要为这个话题选择相同的传输方式。[Node](node/node.h) 创建端点时，[NodeChannelImpl](node/node_channel_impl.h) 优先使用端点显式指定的模式，其次查找话题配置，最后使用进程默认值。选定模式后，[Transport](transport/transport.h) 创建对应的收发端。
+在 [Node 测距示例](#编写一个测距示例)中，`range_sensor` 向 `/demo/range_mm` 发布 **600 mm**，`range_monitor` 在订阅回调中读取这个值。示例默认使用 RTPS。下图每列代表一种传输方式，沿其中一列向下读，就能看到这一帧如何进入订阅队列，最终交给用户回调。
+
+[![Node 消息传输流程。RTPS 和普通 SHM 对消息编码、传输、解码，零拷贝 SHM 直接交付共享块的只读借用。消息进入各自的订阅队列后，Classic 恢复协程，协程取出消息、按需留存历史并执行回调。](doc/image/cmw-message-flow.svg)](doc/image/cmw-message-flow.svg)
+
+**`Publish()` 成功时，回调可能还没执行。** 队列从空变为非空时会通知 Classic。协程处理完一帧后释放当前消息引用并让出执行权，下次调度时继续取帧，队列为空才等待新消息。
+
+**零拷贝时，队列里保存的是只读借用。** 如果异步任务仍持有借用，即使回调已经返回，共享块也会继续被占用。等所有相关读者都释放借用且读取进度越过这一帧，发布端才能复用该块。参见[零拷贝示例](#如何使用-shm-零拷贝)。
+
+<details>
+<summary><strong>沿着源码追踪这条消息</strong></summary>
+
+**创建端点。** 收发双方需要为同一话题选择相同的传输方式。[NodeChannelImpl](node/node_channel_impl.h) 依次检查端点显式配置、话题配置和进程默认值。[Transport](transport/transport.h) 据此创建收发端。零拷贝使用专用的 `CreateZeroCopyPublisher` 和 `CreateZeroCopySubscriber` 接口。
 
 | 通信方式 | 发布端 | 接收端 |
 | --- | --- | --- |
 | RTPS | [RtpsTransmitter](transport/transmitter/rtps_transmitter.h) 用 `DataStream` 编码，通过 Fast DDS 写出 | [RtpsDispatcher](transport/dispatcher/rtps_dispatcher.h) 解码后，接收回调通过 [DataDispatcher](data/data_dispatcher.h) 按通道分发 |
 | 普通 SHM | [ShmTransmitter](transport/transmitter/shm_transmitter.h) 将编码后的字节写入 [ShmQueue](transport/shm/shm_queue.cpp) | [ShmDispatcher](transport/dispatcher/shm_dispatcher.cpp) 的通道工作线程取帧并解码，接收回调直接入队 |
-| 零拷贝 SHM | 发布者通过 [WritableLoan](transport/shm/zero_copy.h) 在共享块内构造数据并提交 | 订阅队列保存只读借用 `ReadableLoan` 的智能指针，无需复制整帧 |
+| 零拷贝 SHM | 发布者通过 [WritableLoan](transport/shm/zero_copy.h) 在共享块内构造数据并提交 | [ShmDispatcher](transport/dispatcher/shm_dispatcher.cpp) 取出只读借用，接收回调将其智能指针直接入队，最后由 [ShmQueue::ReleaseRead](transport/shm/shm_queue.cpp) 更新读取进度 |
 
 如果控制节点和记录节点都订阅测距话题，它们各有一个 [PendingQueue](data/pending_queue.h)。控制节点可用 `KEEP_LATEST` 只保留最新距离，记录节点可用 `BLOCK` 等待空位。具体行为见[队列策略与丢弃统计](#选择队列溢出策略)。
 
-队列从空变为非空时通知 [Classic 调度器](scheduler/policy/scheduler_classic.cpp)。[订阅协程](croutine/croutine_factory.h)取出消息，按历史深度更新 [Blocker](blocker/blocker.h)，再执行用户回调。每处理一帧，协程主动让出执行权。
+[Classic 调度器](scheduler/policy/scheduler_classic.cpp)恢复[订阅协程](croutine/croutine_factory.h)后，协程调用 `TryFetch()` 取帧。[Subscriber](node/subscriber.h) 先按历史深度更新 [Blocker](blocker/blocker.h)，再执行用户回调。
 
 </details>
 
@@ -478,7 +488,7 @@ void RunAsyncExample() {
 
 ## 测试与性能评估
 
-**[v0.1.1](https://github.com/xubenshan/cmw/tree/v0.1.1)** 修复了 x86-64 协程栈对齐问题。AArch64 本机和 [x86-64 GitHub Actions](https://github.com/xubenshan/cmw/actions/runs/50651915403) 的 Release 构建均通过全部 68 项测试。
+AArch64 本机和 [x86-64 GitHub Actions](https://github.com/xubenshan/cmw/actions/runs/50651915403) 的 Release 构建均通过全部 68 项测试。
 
 | 要回答的问题 | 测量范围 | 报告与复测 |
 | --- | --- | --- |

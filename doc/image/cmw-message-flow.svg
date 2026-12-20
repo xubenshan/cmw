@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="646" viewBox="0 0 1200 646"
+     role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">一帧 600 mm 测距数据从 Node 发布端到订阅回调的路径</title>
+  <desc id="desc">沿任意一列向下读。RTPS 和普通 SHM 先编码，再分别经 Fast DDS 和共享队列传输，接收端解码。零拷贝 SHM 在共享块内写入数据，接收端取得只读借用。三种方式都将消息放入各订阅的待处理队列。Classic 调度器恢复订阅协程，协程取帧、按需保留历史并执行用户回调。</desc>
+  <defs>
+    <style>
+      text { font-family: "Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif; font-size: 22px; text-anchor: middle; fill: #172e48 }
+      .head { font-size: 26px; font-weight: 700; fill: #fff }
+      .scope { font-size: 20px; fill: #c9def8 }
+      .stage { font-size: 24px; font-weight: 700 }
+      .number { font-size: 20px; font-weight: 700; fill: #fff }
+      .key { font-size: 23px; font-weight: 700; fill: #124f9b }
+      .detail { font-size: 21px; fill: #405872 }
+      .task { font-size: 23px; font-weight: 700; fill: #066654 }
+      .panel { fill: #fff; stroke: #becfe3; stroke-width: 1.6 }
+      .route { fill: #edf5ff; stroke: #9bbfea; stroke-width: 1.6 }
+      .runtime { fill: #eaf8f4; stroke: #8acbb9; stroke-width: 1.6 }
+      .flow { fill: none; stroke: #2464b3; stroke-width: 3; marker-end: url(#blue) }
+      .run { fill: none; stroke: #0a806a; stroke-width: 3; marker-end: url(#green) }
+    </style>
+    <marker id="blue" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L12 6 0 12Z" fill="#2464b3"/>
+    </marker>
+    <marker id="green" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0L12 6 0 12Z" fill="#0a806a"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="646" rx="20" fill="#f4f7fb"/>
+  <path d="M0 20Q0 0 20 0H1180Q1200 0 1200 20V70H0Z" fill="#132e4c"/>
+  <g aria-label="传输方式">
+    <text class="head" x="88" y="45">传输方式</text>
+    <text class="head" x="278" y="45">RTPS</text>
+    <text class="scope" x="389" y="43">同机或跨机</text>
+    <text class="head" x="642" y="45">普通 SHM</text>
+    <text class="scope" x="743" y="43">同机</text>
+    <text class="head" x="982" y="45">零拷贝 SHM</text>
+    <text class="scope" x="1096" y="43">同机</text>
+    <path d="M165 17V53M505 17V53M845 17V53" stroke="#56728f" stroke-width="2"/>
+  </g>
+
+  <g aria-label="发布">
+    <circle cx="48" cy="132" r="19" fill="#2464b3"/>
+    <text class="number" x="48" y="139">1</text>
+    <text class="stage" x="110" y="141">发布</text>
+    <rect class="panel" x="175" y="90" width="320" height="84" rx="12"/>
+    <rect class="panel" x="515" y="90" width="320" height="84" rx="12"/>
+    <rect class="panel" x="855" y="90" width="320" height="84" rx="12"/>
+    <text class="key" x="335" y="124">Publish(600)</text>
+    <text class="detail" x="335" y="155">DataStream 编码</text>
+    <text class="key" x="675" y="124">Publish(600)</text>
+    <text class="detail" x="675" y="155">DataStream 编码</text>
+    <text class="key" x="1015" y="124">Loan() 借用共享块</text>
+    <text class="detail" x="1015" y="155">原地写入 600</text>
+    <path class="flow" d="M335 175V203"/>
+    <path class="flow" d="M675 175V203"/>
+    <path class="flow" d="M1015 175V203"/>
+  </g>
+
+  <g aria-label="传输">
+    <circle cx="48" cy="240" r="19" fill="#2464b3"/>
+    <text class="number" x="48" y="247">2</text>
+    <text class="stage" x="110" y="249">传输</text>
+    <rect class="route" x="175" y="208" width="320" height="64" rx="12"/>
+    <rect class="route" x="515" y="208" width="320" height="64" rx="12"/>
+    <rect class="route" x="855" y="208" width="320" height="64" rx="12"/>
+    <text class="key" x="335" y="249">Fast DDS 传输字节</text>
+    <text class="key" x="675" y="249">ShmQueue 写入编码数据</text>
+    <text class="key" x="1015" y="249">Publish() 提交共享块</text>
+    <path class="flow" d="M335 273V301"/>
+    <path class="flow" d="M675 273V301"/>
+    <path class="flow" d="M1015 273V301"/>
+  </g>
+
+  <g aria-label="接收">
+    <circle cx="48" cy="351" r="19" fill="#2464b3"/>
+    <text class="number" x="48" y="358">3</text>
+    <text class="stage" x="110" y="360">接收</text>
+    <rect class="panel" x="175" y="306" width="320" height="90" rx="12"/>
+    <rect class="panel" x="515" y="306" width="320" height="90" rx="12"/>
+    <rect class="panel" x="855" y="306" width="320" height="90" rx="12"/>
+    <text class="key" x="335" y="342">RtpsDispatcher 解码</text>
+    <text class="detail" x="335" y="375">DataDispatcher 按话题分发</text>
+    <text class="key" x="675" y="342">ShmDispatcher 解码</text>
+    <text class="detail" x="675" y="375">交付消息对象</text>
+    <text class="key" x="1015" y="342">ShmDispatcher 取帧</text>
+    <text class="detail" x="1015" y="375">交付只读借用 ReadableLoan</text>
+    <path class="flow" d="M335 397V425"/>
+    <path class="flow" d="M675 397V425"/>
+    <path class="flow" d="M1015 397V425"/>
+  </g>
+
+  <g aria-label="入队">
+    <circle cx="48" cy="464" r="19" fill="#2464b3"/>
+    <text class="number" x="48" y="471">4</text>
+    <text class="stage" x="110" y="473">入队</text>
+    <rect class="route" x="175" y="430" width="1000" height="68" rx="12"/>
+    <text class="key" x="335" y="473">PendingQueue</text>
+    <path d="M484 446V482M770 446V482" stroke="#b5ceeb" stroke-width="2"/>
+    <text x="627" y="472">每个订阅独立排队</text>
+    <text x="971" y="472">队列满时按策略丢弃或等待</text>
+    <path class="run" d="M285 499V533"/>
+  </g>
+
+  <g aria-label="执行">
+    <circle cx="48" cy="581" r="19" fill="#0a806a"/>
+    <text class="number" x="48" y="588">5</text>
+    <text class="stage" x="110" y="590">执行</text>
+    <rect class="runtime" x="175" y="538" width="220" height="86" rx="12"/>
+    <rect class="runtime" x="435" y="538" width="220" height="86" rx="12"/>
+    <rect class="runtime" x="695" y="538" width="220" height="86" rx="12"/>
+    <rect class="runtime" x="955" y="538" width="220" height="86" rx="12"/>
+    <text class="task" x="285" y="573">Classic 调度器</text>
+    <text class="detail" x="285" y="605">恢复订阅协程</text>
+    <path class="run" d="M396 581H430"/>
+    <text class="task" x="545" y="573">TryFetch()</text>
+    <text class="detail" x="545" y="605">取出一帧</text>
+    <path class="run" d="M656 581H690"/>
+    <text class="task" x="805" y="573">Blocker</text>
+    <text class="detail" x="805" y="605">按需保留历史</text>
+    <path class="run" d="M916 581H950"/>
+    <text class="task" x="1065" y="573">用户回调</text>
+    <text class="detail" x="1065" y="605">读取 600 mm</text>
+  </g>
+</svg>
