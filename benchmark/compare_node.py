@@ -18,15 +18,21 @@ from run_transport_matrix import ROOT, append_result, parse_output
 
 
 TRANSPORTS = ("rtps", "shm", "shm_zero_copy")
+POLICIES = ("drop_oldest", "drop_newest", "keep_latest", "block")
 Work = namedtuple("Work", "suite payload_bytes rate_hz count warmup pending")
 PACED = ((64, 1000, 1500, 512), (1024, 1000, 1500, 512), (65536, 500, 750, 128),
          (1048576, 100, 200, 32), (4194304, 30, 120, 32))
 BURST_COUNTS = (50000, 30000, 4000, 600, 240)
+DROP_COUNTERS = ("queue_dropped_oldest", "queue_dropped_newest",
+                 "queue_dropped_timeout", "queue_dropped_shutdown")
 COUNTERS = ("attempted", "sent", "send_failed", "received", "lost", "invalid",
-            "duplicates", "out_of_order", "deadline_missed")
+            "duplicates", "out_of_order", "deadline_missed", "queue_received",
+            "queue_enqueued", "queue_dequeued", "queue_dropped", "queue_blocked",
+            "unaccounted_lost", "rx_tail_seen", "drain_timeout") + DROP_COUNTERS
 PER_DELIVERY = ("entry_p50_ns", "entry_p99_ns", "p50_ns", "p95_ns", "p99_ns",
                 "max_ns", "cpu_us_per_delivery")
 MEASURES = ("elapsed_ns", "throughput_msg_per_s", "mib_per_s", "tx_p50_ns", "tx_p99_ns",
+            "queue_high_watermark", "warmup_high_watermark", "queue_pending", "queue_waiting",
             "tx_cpu_us", "rx_cpu_us", "tx_peak_rss_kib", "rx_peak_rss_kib") + PER_DELIVERY
 RESOURCES = tuple(f"{side}_{name}" for side in ("tx", "rx")
                   for name in ("window_ns", "cpu_pct", "nvcsw", "nivcsw"))
@@ -63,6 +69,14 @@ def validate(metrics, work):
                 "complete" if received == work.count else "partial")
     if metrics["delivery_status"] != expected:
         raise ValueError("delivery status disagrees with counters")
+    dropped = int(metrics["queue_dropped"])
+    if (dropped != sum(int(metrics[k]) for k in DROP_COUNTERS) or
+            dropped + int(metrics["unaccounted_lost"]) != int(metrics["lost"]) or
+            int(metrics["queue_received"]) != int(metrics["queue_dequeued"]) + dropped or
+            int(metrics["queue_dequeued"]) != received or
+            int(metrics["queue_pending"]) or int(metrics["queue_waiting"]) or
+            not 0 <= int(metrics["warmup_high_watermark"]) <= int(metrics["queue_high_watermark"]) <= work.pending):
+        raise ValueError("inconsistent queue counters")
     for field in COUNTERS:
         if int(metrics[field]) < 0:
             raise ValueError(f"negative {field}")
@@ -76,14 +90,16 @@ def validate(metrics, work):
             raise ValueError(f"invalid {field}")
 
 
-def measure(args, work, transport, repeat):
-    row = dict(suite=work.suite, repeat=repeat, transport=transport)
+def measure(args, work, transport, overflow, repeat):
+    row = dict(suite=work.suite, repeat=repeat, transport=transport, overflow=overflow,
+               block_timeout_ms=args.block_timeout_ms)
     row.update(work._asdict(), workers=args.worker_count,
                drain_ms=1000, run_status="ok", run_exit_code="",
                run_error="", metrics_valid=0)
     cmd = [str(args.binary), transport, "--size", str(work.payload_bytes),
            "--rate", str(work.rate_hz), "--count", str(work.count), "--warmup", str(work.warmup),
-           "--pending", str(work.pending), "--drain-ms", str(row["drain_ms"])]
+           "--pending", str(work.pending), "--drain-ms", str(row["drain_ms"]),
+           "--overflow", overflow, "--block-timeout-ms", str(args.block_timeout_ms)]
     if args.writer_depth is not None:
         cmd.extend(["--writer-depth", str(args.writer_depth)])
     env = dict(os.environ, CMW_PATH=str(ROOT), CMW_IP="127.0.0.1")
@@ -125,6 +141,8 @@ def measure(args, work, transport, repeat):
         row.update(run_status="failed", run_error=f"exit {proc.returncode}")
     try:
         validate(metrics, work)
+        if metrics["overflow"] != overflow or int(metrics["block_timeout_ms"]) != args.block_timeout_ms:
+            raise ValueError("unexpected overflow policy or timeout")
         expected_depth = (args.writer_depth or 2) if transport == "rtps" else 0
         if int(metrics["writer_depth"]) != expected_depth:
             raise ValueError("unexpected RTPS writer depth")
@@ -139,12 +157,14 @@ def measure(args, work, transport, repeat):
     return row
 
 
-def aggregate(work, transport, rows):
+def aggregate(work, transport, rows, overflow=None):
     # Retain reported error counts, but only compare successful complete/partial runs.
     valid = [row for row in rows if int(row["metrics_valid"])]
     usable = [row for row in valid if row["run_status"] == "ok"]
     delivered = [row for row in usable if int(row["received"])]
-    result = dict(suite=work.suite, payload_bytes=work.payload_bytes, transport=transport)
+    result = dict(suite=work.suite, payload_bytes=work.payload_bytes, transport=transport,
+                  overflow=rows[0]["overflow"] if rows else overflow,
+                  block_timeout_ms=rows[0]["block_timeout_ms"] if rows else None)
     result.update(work._asdict(), workers=rows[0].get("workers") if rows else None,
                   writer_depth=valid[0].get("writer_depth") if valid else None,
                   drain_ms=1000, runs=len(rows), measured_runs=len(valid),
@@ -178,8 +198,8 @@ def aggregate(work, transport, rows):
 def summarize(path, groups):
     with path.open("x", newline="", encoding="utf-8") as output:
         writer = None
-        for (work, transport), rows in groups.items():
-            result = aggregate(work, transport, rows)
+        for (work, transport, overflow), rows in groups.items():
+            result = aggregate(work, transport, rows, overflow)
             if writer is None:
                 writer = csv.DictWriter(output, fieldnames=list(result))
                 writer.writeheader()
@@ -192,8 +212,13 @@ def main():
     parser.add_argument("-o", "--output", type=Path, required=True, help="new raw CSV path")
     parser.add_argument("--repeat", type=int, default=5, help="rounds per workload (default 5)")
     parser.add_argument("--count", type=int, help="override the measured frames per run")
+    parser.add_argument("--rate", type=int, help="override the target Hz for --suite paced")
     parser.add_argument("--suite", choices=("paced", "burst", "default", "all"), default="all")
     parser.add_argument("--pending", type=int, default=32, help="paced and burst depth (default 32)")
+    parser.add_argument("--overflow", nargs="+", choices=POLICIES, default=["drop_oldest"],
+                        help="rotate one or more pending queue policies (default drop_oldest)")
+    parser.add_argument("--block-timeout-ms", type=int, default=100,
+                        help="BLOCK wait in milliseconds (0 = indefinite, default 100)")
     parser.add_argument("--sizes", type=int, choices=[spec[0] for spec in PACED], nargs="+",
                         help="restrict the matrix to selected payload sizes in bytes")
     parser.add_argument("--transports", choices=TRANSPORTS, nargs="+", default=TRANSPORTS)
@@ -203,12 +228,18 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1 or not 1 <= args.pending <= 65536:
         parser.error("require positive --repeat and --pending in 1..65536")
+    if not 0 <= args.block_timeout_ms <= 60000:
+        parser.error("require --block-timeout-ms in 0..60000")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
     if args.workers is not None and not 1 <= args.workers <= 128:
         parser.error("require 1..128 scheduler workers")
     matrix = [w for w in workloads(args.suite, args.pending)
               if not args.sizes or w.payload_bytes in args.sizes]
+    if args.rate is not None:
+        if args.suite != "paced" or not 1 <= args.rate <= 1000000:
+            parser.error("--rate requires --suite paced and a frequency in 1..1000000 Hz")
+        matrix = [work._replace(rate_hz=args.rate) for work in matrix]
     if args.count is not None:
         if not 1 <= args.count <= 1000000:
             parser.error("require --count in 1..1000000")
@@ -216,6 +247,7 @@ def main():
     if not matrix:
         parser.error("the suite contains none of the selected sizes")
     transports = tuple(dict.fromkeys(args.transports))
+    policies = tuple(dict.fromkeys(args.overflow))
     if args.writer_depth is not None and (transports != ("rtps",) or not 1 <= args.writer_depth <= 64):
         parser.error("--writer-depth requires --transports rtps and a depth of 1..64")
     args.binary = args.binary.resolve()
@@ -232,7 +264,8 @@ def main():
         parser.error("choose new paths for both raw and summary CSV files")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.touch(exist_ok=False)
-    groups = {(work, transport): [] for work in matrix for transport in transports}
+    groups = {(work, transport, policy): [] for work in matrix
+              for transport in transports for policy in policies}
     total = len(groups) * args.repeat
     done = failures = partial = 0
     columns = []
@@ -241,15 +274,17 @@ def main():
             for index, work in enumerate(matrix):
                 offset = (repeat - 1 + index) % len(transports)
                 for transport in transports[offset:] + transports[:offset]:
-                    row = measure(args, work, transport, repeat)
-                    columns = append_result(args.output, columns, row)
-                    groups[work, transport].append(row)
-                    done += 1
-                    failures += row["run_status"] != "ok"
-                    partial += row.get("delivery_status") == "partial"
-                    print(f"[{done}/{total}]", work.suite, work.payload_bytes, transport,
-                          row["run_status"], row.get("delivery_status", "-"), row["run_error"],
-                          file=sys.stderr, flush=True)
+                    start = (repeat - 1 + index + transports.index(transport)) % len(policies)
+                    for policy in policies[start:] + policies[:start]:
+                        row = measure(args, work, transport, policy, repeat)
+                        columns = append_result(args.output, columns, row)
+                        groups[work, transport, policy].append(row)
+                        done += 1
+                        failures += row["run_status"] != "ok"
+                        partial += row.get("delivery_status") == "partial"
+                        print(f"[{done}/{total}]", work.suite, work.payload_bytes, transport, policy,
+                              row["run_status"], row.get("delivery_status", "-"), row["run_error"],
+                              file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         print("Interrupted. Saving completed runs.", file=sys.stderr)
         return 130

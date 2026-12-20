@@ -78,6 +78,9 @@ public:
      */
     virtual uint32_t PendingQueueSize() const = 0;
 
+    virtual OverflowPolicy GetOverflowPolicy() const = 0;
+    virtual uint32_t GetBlockTimeoutMs() const = 0;
+    virtual PendingQueueStats GetPendingQueueStats() const = 0;
 
     virtual bool HasPublisher() { return false; }
 
@@ -107,7 +110,8 @@ class ReceiverManager{
     public:
         ~ReceiverManager() { receiver_map_.clear(); }
     
-        auto GetReceiver(const RoleAttributes& role_attr) ->
+        auto GetReceiver(const RoleAttributes& role_attr,
+                         const std::shared_ptr<data::PendingQueue<MessageT>>& queue = nullptr) ->
                 typename std::shared_ptr<transport::Receiver<MessageT>>;
     private:
         std::unordered_map<std::string, 
@@ -120,7 +124,9 @@ template <typename MessageT>
 ReceiverManager<MessageT>::ReceiverManager() {}
 
 template <typename MessageT>
-auto ReceiverManager<MessageT>::GetReceiver(const RoleAttributes& role_attr) ->
+auto ReceiverManager<MessageT>::GetReceiver(
+        const RoleAttributes& role_attr,
+        const std::shared_ptr<data::PendingQueue<MessageT>>& queue) ->
                 typename std::shared_ptr<transport::Receiver<MessageT>>{
     
     if (role_attr.transport_mode != RTPS) return nullptr;
@@ -138,8 +144,11 @@ auto ReceiverManager<MessageT>::GetReceiver(const RoleAttributes& role_attr) ->
             AERROR << "Conflicting QoS for shared RTPS reader on " << channel_name;
             return nullptr;
         }
+        if (queue) data::DataDispatcher<MessageT>::Instance()->AddQueue(role_attr.channel_id, queue);
         return existing->second;
     }
+    // Install the first queue before the RTPS reader can replay history.
+    if (queue) data::DataDispatcher<MessageT>::Instance()->AddQueue(role_attr.channel_id, queue);
     auto receiver = transport::Transport::Instance()->CreateReceiver<MessageT>(
                     role_attr, [](const std::shared_ptr<MessageT>& msg,
                                   const transport::MessageInfo& msg_info,

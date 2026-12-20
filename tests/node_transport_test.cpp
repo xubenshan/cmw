@@ -86,9 +86,13 @@ bool CheckConfig() {
     options.pending_queue_size = 0;
     CHECK(!node->CreateSubscriber<uint64_t>(options));
     options.pending_queue_size = 3;
+    options.overflow_policy = static_cast<OverflowPolicy>(-1);
+    CHECK(!node->CreateSubscriber<uint64_t>(options));
+    options.overflow_policy = OverflowPolicy::DROP_NEWEST;
     const auto copy = options;
     auto local = node->CreateSubscriber<uint64_t>(copy);
     CHECK(local && local->GetTransportMode() == SHM && local->PendingQueueSize() == 3);
+    CHECK(local->GetOverflowPolicy() == OverflowPolicy::DROP_NEWEST);
     CHECK(!local->HasPublisher() && !node->CreateSubscriber<uint64_t>(options));
     auto override = node->CreatePublisher<uint64_t>(cmd, SHM);
     CHECK(override && local->HasPublisher() && override->Publish(uint64_t{99}));
@@ -276,6 +280,9 @@ bool CheckSlowSubscriber(const std::string& name) {
     slow->Shutdown();
     fast->Shutdown();
     CHECK(valid && fast_count == 6 && slow_count == 3);
+    CHECK(slow->GetOverflowPolicy() == OverflowPolicy::DROP_OLDEST);
+    CHECK(slow->GetPendingQueueStats().dropped_oldest == 3);
+    CHECK(fast->GetPendingQueueStats().dequeued == 6 && !fast->GetPendingQueueStats().Dropped());
     auto larger = pub->Loan(1024 * 1024);
     CHECK(larger);
     return true;

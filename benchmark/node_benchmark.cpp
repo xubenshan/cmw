@@ -29,6 +29,9 @@ using transport::ReadableLoan;
 struct Settings {
     std::string name, topic;
     OptionalMode mode = RTPS;
+    std::string overflow = "drop_oldest";
+    OverflowPolicy policy = OverflowPolicy::DROP_OLDEST;
+    uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS;
     uint64_t bytes = 1024, count = 1000, rate = 100, warmup = 32;
     uint32_t pending = 32, drain_ms = 1000, writer_depth = 2;
     bool strict = false;
@@ -53,6 +56,14 @@ Settings Parse(int argc, char** argv) {
         else if (key == "--rate") s.rate = Number(argv[i], 0, 1000000);
         else if (key == "--warmup") s.warmup = Number(argv[i], 1, 10000);
         else if (key == "--pending") s.pending = Number(argv[i], 1, 65536);
+        else if (key == "--overflow") {
+            s.overflow = argv[i];
+            if (s.overflow == "drop_oldest") s.policy = OverflowPolicy::DROP_OLDEST;
+            else if (s.overflow == "drop_newest") s.policy = OverflowPolicy::DROP_NEWEST;
+            else if (s.overflow == "keep_latest") s.policy = OverflowPolicy::KEEP_LATEST;
+            else if (s.overflow == "block") s.policy = OverflowPolicy::BLOCK;
+            else throw std::invalid_argument("unknown queue overflow policy");
+        } else if (key == "--block-timeout-ms") s.block_timeout_ms = Number(argv[i], 0, 60000);
         else if (key == "--writer-depth" && s.mode == RTPS)
             s.writer_depth = Number(argv[i], 1, 64);
         else if (key == "--drain-ms") s.drain_ms = Number(argv[i], 1, 60000);
@@ -223,6 +234,8 @@ std::shared_ptr<SubscriberBase> Subscribe(Node& node, const std::shared_ptr<Inbo
     config.transport_mode = inbox->s.mode;
     config.qos_profile.depth = 2;
     config.pending_queue_size = inbox->s.pending;
+    config.overflow_policy = inbox->s.policy;
+    config.block_timeout_ms = inbox->s.block_timeout_ms;
     if (config.transport_mode == SHM_ZERO_COPY) {
         return node.CreateZeroCopySubscriber(config,
             [inbox](const std::shared_ptr<const ReadableLoan>& loan) {
@@ -250,7 +263,8 @@ bool Receive(const Settings& s, Control& peer) {
     auto node = CreateNode("node_rx_" + std::to_string(getpid()));
     auto inbox = std::make_shared<Inbox>(s);
     auto sub = Subscribe(*node, inbox);
-    if (!sub || sub->GetTransportMode() != s.mode || sub->PendingQueueSize() != s.pending)
+    if (!sub || sub->GetTransportMode() != s.mode || sub->PendingQueueSize() != s.pending ||
+        sub->GetOverflowPolicy() != s.policy || sub->GetBlockTimeoutMs() != s.block_timeout_ms)
         throw std::runtime_error("wrong or missing Node subscriber");
     WaitForDiscovery([&] { return sub->HasPublisher(); });
     inbox->WaitForProbe(0);
@@ -259,6 +273,8 @@ bool Receive(const Settings& s, Control& peer) {
         inbox->WaitForProbe(i);
         peer.Send(std::to_string(i));
     }
+    // The sender cannot start measured traffic until we release the barrier.
+    const auto warm = sub->GetPendingQueueStats();
     const auto before = Usage::Now();
     const auto begin = MonotonicNs();
     peer.Send("start");
@@ -268,18 +284,29 @@ bool Receive(const Settings& s, Control& peer) {
     const auto sent = Number(peer.Read(), 0, s.count);
     Usage rx;
     uint64_t rx_ns;
+    bool tail_seen, drain_timeout = false;
     {
         std::unique_lock<std::mutex> lock(inbox->mutex);
-        inbox->changed.wait_for(lock, std::chrono::milliseconds(s.drain_ms),
-                                [&] { return inbox->done.Received() >= sent; });
-        // Avoid charging the receiver for the entire drain timeout when an
-        // earlier sample was lost but we actually observed the last sequence.
-        const bool tail = inbox->last_ns && inbox->completion.back() == inbox->last_ns;
-        rx = (tail ? inbox->tail_usage : Usage::Now()).Since(before);
-        rx_ns = (tail ? inbox->last_ns : MonotonicNs()) - begin;
+        // A rejected final frame never signals the callback. Poll only after
+        // publishing finishes and stop as soon as all deliveries are accounted
+        // for, so a deliberate queue drop does not add a full second of CPU.
+        const auto deadline = Clock::now() + std::chrono::milliseconds(s.drain_ms);
+        while (inbox->done.Received() + (sub->GetPendingQueueStats().Dropped() - warm.Dropped()) < sent) {
+            if (Clock::now() >= deadline) {
+                drain_timeout = true;
+                break;
+            }
+            inbox->changed.wait_until(lock, std::min(deadline, Clock::now() + 1ms));
+        }
+        // Use the callback-side sample whenever possible. Otherwise report
+        // the receiver observation window explicitly, including the drain.
+        tail_seen = inbox->last_ns && inbox->completion.back() == inbox->last_ns;
+        rx = (tail_seen ? inbox->tail_usage : Usage::Now()).Since(before);
+        rx_ns = (tail_seen ? inbox->last_ns : MonotonicNs()) - begin;
     }
     std::this_thread::sleep_for(5ms);  // observe trailing duplicates
     sub->Shutdown();
+    const auto queue = sub->GetPendingQueueStats();
     peer.Send("drained");
     const auto write50 = Number(peer.Read(), 0, 9999999999999999999ULL);
     const auto write99 = Number(peer.Read(), 0, 9999999999999999999ULL);
@@ -293,18 +320,38 @@ bool Receive(const Settings& s, Control& peer) {
             if (inbox->completion[i] > tx.start_ns + s.Offset(i + 2)) ++missed;
     }
     const auto lost = sent >= stats.received ? sent - stats.received : 0;
+    const auto dropped = queue.Dropped() - warm.Dropped();
+    const auto queue_received = queue.received - warm.received;
+    const auto queue_dequeued = queue.dequeued - warm.dequeued;
     const bool valid = stats.received && stats.received <= sent && !stats.invalid &&
-                       !stats.out_of_order && !stats.duplicates;
+                       !stats.out_of_order && !stats.duplicates && dropped <= lost &&
+                       !queue.pending && !queue.waiting && queue_dequeued == stats.received &&
+                       queue_received == queue_dequeued + dropped;
     const bool complete = valid && stats.received == s.count;
     std::ostringstream out;
     out << std::setprecision(12) << "transport_" << s.name
         << " layer=node mode=process sender_pid=" << tx.pid << " receiver_pid=" << getpid()
         << " payload_bytes=" << s.bytes << " rate_hz=" << s.rate << " pending=" << s.pending
+        << " overflow=" << s.overflow << " block_timeout_ms=" << s.block_timeout_ms
         << " writer_depth=" << (s.mode == RTPS ? s.writer_depth : 0)
         << " warmup=" << s.warmup << " drain_ms=" << s.drain_ms
         << " validation=full delivery_status=" << (!valid ? "invalid" : complete ? "complete" : "partial")
         << " attempted=" << s.count << " sent=" << sent << " send_failed=" << s.count - sent
         << " received=" << stats.received << " lost=" << lost
+        << " queue_received=" << queue_received
+        << " queue_enqueued=" << queue.enqueued - warm.enqueued
+        << " queue_dequeued=" << queue_dequeued
+        << " queue_dropped=" << dropped
+        << " queue_dropped_oldest=" << queue.dropped_oldest - warm.dropped_oldest
+        << " queue_dropped_newest=" << queue.dropped_newest - warm.dropped_newest
+        << " queue_dropped_timeout=" << queue.dropped_timeout - warm.dropped_timeout
+        << " queue_dropped_shutdown=" << queue.dropped_shutdown - warm.dropped_shutdown
+        << " queue_blocked=" << queue.blocked - warm.blocked
+        << " queue_high_watermark=" << queue.high_watermark
+        << " warmup_high_watermark=" << warm.high_watermark
+        << " queue_pending=" << queue.pending << " queue_waiting=" << queue.waiting
+        << " unaccounted_lost=" << (lost >= dropped ? lost - dropped : 0)
+        << " rx_tail_seen=" << tail_seen << " drain_timeout=" << drain_timeout
         << " invalid=" << stats.invalid << " duplicates=" << stats.duplicates
         << " out_of_order=" << stats.out_of_order << " deadline_missed=" << missed
         << " elapsed_ns=" << elapsed << " throughput_msg_per_s=" << stats.throughput_msg_per_s
@@ -367,7 +414,8 @@ bool Run(const Settings& s) {
 
 int main(int argc, char** argv) {
     const char* usage = "cmw_benchmark_node rtps|shm|shm_zero_copy [--size BYTES] [--count N] "
-        "[--rate HZ (0 = unpaced)] [--pending N] [--warmup N] [--drain-ms MS] [--writer-depth N (RTPS)] [--strict]";
+        "[--rate HZ (0 = unpaced)] [--pending N] [--warmup N] [--drain-ms MS] [--writer-depth N (RTPS)] "
+        "[--overflow drop_oldest|drop_newest|keep_latest|block] [--block-timeout-ms MS (0 = indefinite)] [--strict]";
     if (argc == 2 && std::string(argv[1]) == "--help") {
         std::cout << usage << '\n';
         return 0;

@@ -52,7 +52,8 @@ class Node {
     template <typename T>
     std::shared_ptr<Subscriber<T>> CreateSubscriber(
             const SubscriberConfig& options, const CallbackFunc<T>& callback = nullptr) {
-        return AddSubscriber<T>(options.Attributes(), callback, options.pending_queue_size);
+        return AddSubscriber<T>(options.Attributes(), callback, options.pending_queue_size,
+                                options.overflow_policy, options.block_timeout_ms);
     }
 
     template <typename T>
@@ -87,8 +88,9 @@ class Node {
             const SubscriberConfig& options, const ZeroCopyCallback& callback) {
         auto attr = options.Attributes();
         if (attr.transport_mode == MODE_DEFAULT) attr.transport_mode = SHM_ZERO_COPY;
-        return AddSubscriber<const transport::ReadableLoan>(attr, callback,
-                                                            options.pending_queue_size);
+        return AddSubscriber<const transport::ReadableLoan>(
+            attr, callback, options.pending_queue_size, options.overflow_policy,
+            options.block_timeout_ms);
     }
 
     void Observe();
@@ -109,11 +111,13 @@ class Node {
 
     template <typename T>
     std::shared_ptr<Subscriber<T>> AddSubscriber(
-            RoleAttributes attr, const CallbackFunc<T>& callback, uint32_t pending) {
+            RoleAttributes attr, const CallbackFunc<T>& callback, uint32_t pending,
+            OverflowPolicy policy = OverflowPolicy::DROP_OLDEST,
+            uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS) {
         if (!node_channel_impl_->FillInAttr(
                 &attr, std::is_same<T, const transport::ReadableLoan>::value)) return nullptr;
         const auto key = std::make_pair(attr.channel_name, attr.transport_mode);
-        auto sub = std::make_shared<Subscriber<T>>(attr, callback, pending);
+        auto sub = std::make_shared<Subscriber<T>>(attr, callback, pending, policy, block_timeout_ms);
         std::shared_ptr<SubscriberBase> retired;
         {
             // Reserve the key without holding the map lock during discovery.

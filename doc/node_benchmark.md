@@ -1,5 +1,7 @@
 # 完整 Node 链路性能对比
 
+> 本文记录引入可配置队列之前的版本，描述的缓存行为和数据对应当时实现。新版本的队列策略、默认行为和同负载复测见[订阅队列溢出策略与性能对比](node_queue.md)。
+
 本次在同一台 AArch64 虚拟机上，对 RTPS、普通 SHM 和端到端零拷贝 SHM 做一发一收、跨进程对比。通过公开的 Node 接口创建发布者和订阅者，测量消息从生成到用户回调完成校验的全过程。主实验使用 32 帧待处理队列，另测项目默认的 1 帧队列。
 
 [逐轮记录](results/node-runs.csv) · [分组汇总](results/node-summary.csv) · [基准程序](../benchmark/node_benchmark.cpp) · [复测脚本](../benchmark/compare_node.py)

@@ -42,7 +42,9 @@ public:
 
     explicit Subscriber(const RoleAttributes& role_attr,
                         const CallbackFunc<MessageT>& subscriber_func = nullptr,
-                        uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE);
+                        uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE,
+                        OverflowPolicy policy = OverflowPolicy::DROP_OLDEST,
+                        uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS);
     virtual ~Subscriber();
     bool Init() override;
     void Shutdown() override;
@@ -81,6 +83,12 @@ public:
      * @return uint32_t the value of pending queue size
      */
     uint32_t PendingQueueSize() const override;
+    OverflowPolicy GetOverflowPolicy() const override { return policy_; }
+    uint32_t GetBlockTimeoutMs() const override { return block_timeout_ms_; }
+    PendingQueueStats GetPendingQueueStats() const override {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        return queue_ ? queue_->Stats() : final_stats_;
+    }
 
     /**
      * @brief Get time interval of since last receive message
@@ -147,11 +155,14 @@ private:
     CallbackFunc<MessageT> subscriber_func_;
     static constexpr bool kLoaned =
         std::is_same<MessageT, const transport::ReadableLoan>::value;
-    bool Start(const CallbackFunc<MessageT>& func);
-    std::shared_ptr<ShmVisitor<MessageT>> StartShmTask(const CallbackFunc<MessageT>& func);
+    void OpenReceiver();
+    const OverflowPolicy policy_;
+    const uint32_t block_timeout_ms_;
+    std::shared_ptr<data::PendingQueue<MessageT>> queue_;
+    PendingQueueStats final_stats_;
     void StopTask(std::unique_lock<std::mutex>& lock);
 
-    std::mutex lifecycle_mutex_;
+    mutable std::mutex lifecycle_mutex_;
     bool transitioning_ = false;
     mutable std::mutex receive_mutex_;
     transport::EndpointPtr receiver_;
@@ -166,10 +177,12 @@ private:
 template <typename MessageT>
 Subscriber<MessageT>::Subscriber(const RoleAttributes& role_attr,
                         const CallbackFunc<MessageT>& subscriber_func,
-                        uint32_t pending_queue_size)
-                        : SubscriberBase(role_attr) ,
+                        uint32_t pending_queue_size, OverflowPolicy policy,
+                        uint32_t block_timeout_ms)
+                        : SubscriberBase(role_attr),
                           pending_queue_size_(pending_queue_size),
-                          subscriber_func_(subscriber_func){
+                          subscriber_func_(subscriber_func),
+                          policy_(policy), block_timeout_ms_(block_timeout_ms) {
     // A retained loan pins a shared block and can prevent segment growth.
     blocker_.reset(new blocker::Blocker<MessageT>(blocker::BlockerAttr(
         kLoaned ? 0 : role_attr.qos_profile.depth, role_attr.channel_name)));
@@ -195,45 +208,26 @@ void Subscriber<MessageT>::Observe(){
 
 
 template <typename MessageT>
-bool Subscriber<MessageT>::Start(const CallbackFunc<MessageT>& func) {
+void Subscriber<MessageT>::OpenReceiver() {
     if (role_attr_.transport_mode == RTPS) {
-        auto visitor = std::make_shared<data::DataVisitor<MessageT>>(
-            role_attr_.channel_id, pending_queue_size_);
-        auto factory = croutine::CreateRoutineFactory<MessageT>(func, visitor);
-        if (!scheduler::Instance()->CreateTask(factory, croutine_name_)) return false;
-        receiver_ = ReceiverManager<MessageT>::Instance()->GetReceiver(role_attr_);
+        receiver_ = ReceiverManager<MessageT>::Instance()->GetReceiver(role_attr_, queue_);
     } else {
-        auto visitor = StartShmTask(func);
-        if (!visitor) return false;
         receiver_ = transport::Transport::Instance()->CreateReceiver<MessageT>(
-            role_attr_, [visitor](const std::shared_ptr<MessageT>& msg,
-                                 const transport::MessageInfo&, const RoleAttributes&) {
-                visitor->Push(msg);
+            role_attr_, [queue = queue_](const std::shared_ptr<MessageT>& msg,
+                                          const transport::MessageInfo&, const RoleAttributes&) {
+                queue->Push(msg);
             }, SHM);
     }
-    return true;
 }
 
 // Keep the loan path entirely outside the serialization templates.
 template <>
-inline bool Subscriber<const transport::ReadableLoan>::Start(
-        const CallbackFunc<const transport::ReadableLoan>& func) {
-    auto visitor = StartShmTask(func);
-    if (!visitor) return false;
+inline void Subscriber<const transport::ReadableLoan>::OpenReceiver() {
     receiver_ = transport::Transport::Instance()->CreateZeroCopyReceiver(
-        role_attr_, [visitor](const std::shared_ptr<const transport::ReadableLoan>& msg,
-                             const transport::MessageInfo&, const RoleAttributes&) {
-            visitor->Push(msg);
+        role_attr_, [queue = queue_](const std::shared_ptr<const transport::ReadableLoan>& msg,
+                                      const transport::MessageInfo&, const RoleAttributes&) {
+            queue->Push(msg);
         });
-    return true;
-}
-
-template <typename MessageT>
-auto Subscriber<MessageT>::StartShmTask(const CallbackFunc<MessageT>& func)
-        -> std::shared_ptr<ShmVisitor<MessageT>> {
-    auto visitor = std::make_shared<ShmVisitor<MessageT>>(pending_queue_size_);
-    auto factory = croutine::CreateSingleRoutineFactory<MessageT>(func, visitor);
-    return scheduler::Instance()->CreateTask(factory, croutine_name_) ? visitor : nullptr;
 }
 
 template <typename MessageT>
@@ -241,8 +235,10 @@ bool Subscriber<MessageT>::Init() {
     std::unique_lock<std::mutex> lock(lifecycle_mutex_);
     if (init_) return true;
     if (transitioning_ || !pending_queue_size_ || (kLoaned && !subscriber_func_) ||
+        (policy_ != OverflowPolicy::DROP_OLDEST && policy_ != OverflowPolicy::DROP_NEWEST &&
+         policy_ != OverflowPolicy::KEEP_LATEST && policy_ != OverflowPolicy::BLOCK) ||
         !SupportsTransportMode(role_attr_.transport_mode, kLoaned)) {
-        AERROR << "Invalid subscriber mode, callback or queue size on " << GetChannelName();
+        AERROR << "Invalid subscriber mode, callback or queue configuration on " << GetChannelName();
         return false;
     }
     croutine_name_ = role_attr_.node_name + "_" + role_attr_.channel_name;
@@ -263,7 +259,18 @@ bool Subscriber<MessageT>::Init() {
             AERROR << "Subscriber callback threw an unknown exception";
         }
     };
-    if (!Start(func)) return false;
+    auto queue = std::make_shared<data::PendingQueue<MessageT>>(
+        pending_queue_size_, policy_, block_timeout_ms_);
+    auto factory = croutine::CreateSingleRoutineFactory<MessageT>(func, queue);
+    if (!scheduler::Instance()->CreateTask(factory, croutine_name_)) return false;
+    queue_ = std::move(queue);
+    // RTPS registration can replay history synchronously. A callback must be
+    // able to query its queue while the reader is being opened.
+    transitioning_ = true;
+    lock.unlock();
+    OpenReceiver();
+    lock.lock();
+    transitioning_ = false;
     if (receiver_) {
         role_attr_.id = receiver_->id().HashValue();
         channel_manager_ = discovery::TopologyManager::Instance()->channel_manager();
@@ -287,11 +294,16 @@ template <typename MessageT>
 void Subscriber<MessageT>::StopTask(std::unique_lock<std::mutex>& lock) {
     transitioning_ = true;
     lock.unlock();
+    // Unblock producers before removing a receiver: SHM waits for its channel
+    // worker, which may itself be waiting for this subscription to make space.
+    queue_->Close();
     if (receiver_) channel_manager_->Leave(role_attr_, RoleType::ROLE_READER);
     receiver_.reset();
     scheduler::Instance()->RemoveTask(croutine_name_);
     if (kLoaned) ClearData();
     lock.lock();
+    final_stats_ = queue_->Stats();
+    queue_.reset();
     transitioning_ = false;
 }
 

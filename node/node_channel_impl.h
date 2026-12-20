@@ -21,6 +21,9 @@ struct SubscriberConfig {
     QosProfile qos_profile;
     // The pending queue and the history exposed by Observe are independent.
     uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE;
+    OverflowPolicy overflow_policy = OverflowPolicy::DROP_OLDEST;
+    // For BLOCK only. Zero waits until space is available or the queue closes.
+    uint32_t block_timeout_ms = DEFAULT_BLOCK_TIMEOUT_MS;
     OptionalMode transport_mode = MODE_DEFAULT;
 
     RoleAttributes Attributes() const {
