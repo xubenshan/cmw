@@ -86,6 +86,12 @@ if(BUILD_TESTING)
     add_test(NAME logger_concurrent COMMAND cmw_test_logger)
     set_tests_properties(logger_concurrent PROPERTIES TIMEOUT 15)
 
+    add_executable(cmw_test_context_pool tests/context_pool_test.cpp)
+    target_link_libraries(cmw_test_context_pool PRIVATE cmw)
+    add_test(NAME context_pool_concurrent COMMAND cmw_test_context_pool)
+    set_tests_properties(context_pool_concurrent PROPERTIES
+        TIMEOUT 30 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_serialize tests/data_stream_test.cpp)
     target_link_libraries(cmw_test_serialize PRIVATE cmw)
     add_test(NAME data_stream_regression COMMAND cmw_test_serialize)
