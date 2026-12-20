@@ -104,6 +104,12 @@ if(BUILD_TESTING)
     set_tests_properties(subscriber_yield PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 10 RUN_SERIAL TRUE)
 
+    add_executable(cmw_test_blocker tests/blocker_test.cpp)
+    target_link_libraries(cmw_test_blocker PRIVATE cmw)
+    add_test(NAME blocker_reentrant COMMAND cmw_test_blocker)
+    set_tests_properties(blocker_reentrant PROPERTIES
+        TIMEOUT 10 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_serialize tests/data_stream_test.cpp)
     target_link_libraries(cmw_test_serialize PRIVATE cmw)
     add_test(NAME data_stream_regression COMMAND cmw_test_serialize)

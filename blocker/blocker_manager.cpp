@@ -18,11 +18,13 @@ void BlockerManager::Observe() {
 }
 
 void BlockerManager::Reset() {
-  std::lock_guard<std::mutex> lock(blocker_mutex_);
-  for (auto& item : blockers_) {
-    item.second->Reset();
+  BlockerMap retired;
+  {
+    std::lock_guard<std::mutex> lock(blocker_mutex_);
+    retired.swap(blockers_);
   }
-  blockers_.clear();
+  // Destroying a callback capture can call back into the manager.
+  for (auto& item : retired) item.second->Reset();
 }
 
 

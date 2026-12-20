@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 
@@ -98,8 +99,12 @@ private:
 
     mutable std::mutex msg_mutex_;
 
-    CallbackMap published_callbacks_;
-    mutable std::mutex cb_mutex_;
+    using CallbackPtr = std::shared_ptr<Callback>;
+    std::unordered_map<std::string, CallbackPtr> published_callbacks_;
+    std::mutex cb_mutex_;
+    // Preserve serial delivery across publishers, including mutable callbacks.
+    // A callback may publish recursively on this same thread.
+    std::recursive_mutex delivery_mutex_;
 
 };
 
@@ -132,9 +137,10 @@ void Blocker<T>::Reset() {
         published_msg_queue_.clear();
     }
 
+    decltype(published_callbacks_) retired;
     {
         std::lock_guard<std::mutex> lock(cb_mutex_);
-        published_callbacks_.clear();
+        retired.swap(published_callbacks_);
     }
 }
 
@@ -171,18 +177,22 @@ bool Blocker<T>::IsPublishedEmpty() const {
 template <typename T>
 bool Blocker<T>::Subscribe(const std::string& callback_id,
                            const Callback& callback){
+    auto entry = std::make_shared<Callback>(callback);
     std::lock_guard<std::mutex> lock(cb_mutex_);
-    if (published_callbacks_.find(callback_id) != published_callbacks_.end()) {
-        return false;
-    }
-    published_callbacks_[callback_id] = callback;
-    return true;
+    return published_callbacks_.emplace(callback_id, entry).second;
 }
 
 template <typename T>
 bool Blocker<T>::Unsubscribe(const std::string& callback_id) {
-  std::lock_guard<std::mutex> lock(cb_mutex_);
-  return published_callbacks_.erase(callback_id) != 0;
+  CallbackPtr retired;
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    auto it = published_callbacks_.find(callback_id);
+    if (it == published_callbacks_.end()) return false;
+    retired = std::move(it->second);
+    published_callbacks_.erase(it);
+  }
+  return true;
 }
 
 template <typename T>
@@ -267,10 +277,16 @@ void Blocker<T>::Enqueue(const MessagePtr& msg) {
 
 template <typename T>
 void Blocker<T>::Notify(const MessagePtr& msg) {
-  std::lock_guard<std::mutex> lock(cb_mutex_);
-  for (const auto& item : published_callbacks_) {
-    item.second(msg);
+  std::lock_guard<std::recursive_mutex> delivery(delivery_mutex_);
+  std::vector<CallbackPtr> callbacks;
+  {
+    std::lock_guard<std::mutex> lock(cb_mutex_);
+    callbacks.reserve(published_callbacks_.size());
+    for (const auto& item : published_callbacks_) callbacks.push_back(item.second);
   }
+  // A subscription change applies to the next snapshot. Keep the original
+  // callable alive even if it removes itself during this invocation.
+  for (const auto& callback : callbacks) (*callback)(msg);
 }
 
 
