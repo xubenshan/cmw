@@ -23,6 +23,7 @@ struct SchedulerConf {
     std::string process_level_cpuset;
     std::vector<InnerThread> threads;
     ClassicConf classic_conf;
+    uint32_t async_queue_capacity = 1000;
 };
 
 }

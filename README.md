@@ -97,7 +97,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 56 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 59 项 CTest 用例。
 
 ## 避障仿真
 
@@ -413,6 +413,36 @@ Node 的 RTPS 任务名沿用 `节点名_话题名`。普通 SHM 和零拷贝 SH
 - `process_level_cpuset` 设置创建调度器的线程及其后续新线程继承的 CPU 集合。已经运行的其他线程不受影响。应用绑定后会读回实际掩码，如果内核只接受了部分 CPU，会告警并尝试恢复原掩码。
 - `processor_policy` 和 `processor_prio` 控制 Linux 工作线程。留空策略时保持系统默认值。`SCHED_OTHER` 使用 nice 值（−20 到 19），`SCHED_FIFO`、`SCHED_RR` 使用系统允许的实时优先级。实时设置超出权限时保留原策略并记录失败原因。可用 `ps -L -p <PID> -o tid,cls,rtprio,ni,psr` 检查线程策略，用 `taskset -pc <TID>` 核对允许的 CPU 集合。协程的 `tasks[].prio` 仍只在组内生效。
 
+### 异步任务队列与过载处理
+
+使用 [`Async` 和 `AsyncFor`](task/task.h) 提交独立任务。工作协程数沿用 Classic 首组的线程数。全局 [`scheduler_conf.async_queue_capacity`](conf/cmw.pb.conf) 默认是 1000，只统计尚未开始的任务。容量必须是正整数，零值、负数、小数和超出 `uint32_t` 范围的值会导致配置加载失败。该配置与各个订阅的 `pending_queue_size` 相互独立。
+
+```cpp
+#include <cmw/task/task.h>
+#include <iostream>
+
+// 在 Init() 成功后，由普通线程提交并读取结果。
+void RunAsyncExample() {
+    using namespace hnu::cmw;
+    auto result = AsyncFor(std::chrono::milliseconds(20), [](int n) { return n * 2; }, 21);
+    try {
+        std::cout << result.get() << '\n';
+    } catch (const AsyncTaskError& error) {
+        if (error.code() == AsyncError::QUEUE_FULL) std::cerr << "队列已满\n";
+        if (error.code() == AsyncError::TIMEOUT) std::cerr << "等待入队超时\n";
+        if (error.code() == AsyncError::SHUTDOWN) std::cerr << "服务关闭，任务未完成\n";
+    }
+    const auto stats = GetAsyncQueueStats();
+    std::cout << "pending=" << stats.pending << " peak=" << stats.high_watermark
+              << " rejected=" << stats.rejected_full << " timeout=" << stats.timed_out << '\n';
+}
+```
+
+- `Async(...)` 保留原来的调用方式。满队列时立即返回已就绪的 `future`，调用 `get()` 可读到 `QUEUE_FULL`。用户函数抛出的异常仍按原类型传给调用方。
+- `AsyncFor(timeout, ...)` 在普通线程上最多等待指定时间获取空位。这个时间只限制入队等待，执行时长由任务本身决定。超时为零或负数时立即尝试一次。协程内队列已满时始终返回 `QUEUE_FULL`，避免占住负责取任务的线程。不要在工作协程中同步等待同一组还没执行的任务。
+- 首次查询统计也会初始化工作协程。提交成功时至多通知一个空闲协程。每完成一个任务，工作协程会主动让出执行权。快照满足 `submitted = accepted + waiting + rejected_full + timed_out + rejected_shutdown` 和 `accepted = pending + running + completed + cancelled`。其中 `completed` 包含用户代码已执行并抛出异常的任务，`running` 包含已开始但暂时挂起的任务。
+- 请从外部线程调用 `Clear()`。关闭时会唤醒等待提交的线程，取消排队中和已挂起的任务，相关 `future` 返回 `SHUTDOWN`。正在执行的同步代码需要返回或主动让出，长期阻塞会推迟关闭。取消挂起协程时不会展开用户栈，必要的清理工作应在关闭前完成。异步任务内直接关闭自己的任务池或调用 `Clear()` 会抛出 `std::logic_error`，可从该任务的 `future` 获取。
+
 ## 测试与性能评估
 
 ### 运行回归测试
@@ -426,6 +456,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 测试范围 | 主要检查内容 |
 | --- | --- |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
+| 异步任务 | [任务队列回归](tests/async_queue_test.cpp)覆盖容量 1000 和 4、并发提交、超时、关闭取消、首次提交与关闭竞争、用户异常和统计核对 |
 | Classic 调度 | [调度器回归](tests/classic_scheduler_test.cpp)覆盖通知与挂起交错、并发唤醒、分组隔离、优先级、定时器、同名任务重建和关闭。[线程配置测试](tests/scheduler_affinity_test.cpp)读回实际绑定、调度策略和优先级 |
 | SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
 | SHM 零拷贝 | [借用生命周期](tests/shm_zero_copy_test.cpp)覆盖取消、跨回调持有、乱序归还、扩容和两种模式共存。[跨进程测试](tests/shm_zero_copy_process_test.cpp)逐帧核对共享段 ID、偏移与图像内容，检查异常退出后的恢复 |
@@ -437,7 +468,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 订阅队列 | [三种模式的四种队列策略](tests/node_queue_test.cpp)、精确丢弃统计、超时、退出唤醒和零拷贝借用归还。[同话题多订阅测试](tests/node_fanout_test.cpp)检查快慢订阅隔离、动态切换和等待队列溢出 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端、三种传输模式的 Node 端到端交付 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 43 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 46 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量 Classic 调度开销
 

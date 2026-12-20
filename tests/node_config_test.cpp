@@ -55,7 +55,8 @@ bool TestConfig(const std::string& root, const std::string& path) {
     };
     const auto& modes = config.transport_conf;
     if (!load(R"({"scheduler_conf":{"routine_num":10}})") ||
-        config.scheduler_conf.routine_num != 10 || modes.Resolve("/other") != RTPS) return false;
+        config.scheduler_conf.routine_num != 10 || config.scheduler_conf.async_queue_capacity != 1000 ||
+        modes.Resolve("/other") != RTPS) return false;
     if (!load(R"({"transport_conf":{"default_mode":"SHM_ZERO_COPY"}})") ||
         modes.Resolve("/other") != SHM_ZERO_COPY) return false;
     if (!load(R"({"transport_conf":{"default_mode":"SHM",
@@ -67,6 +68,10 @@ bool TestConfig(const std::string& root, const std::string& path) {
 
     for (const auto* bad : {
              "{", "[]", "{} trailing", R"({"transport_conf":null})",
+             R"({"scheduler_conf":{"async_queue_capacity":0}})",
+             R"({"scheduler_conf":{"async_queue_capacity":-1}})",
+             R"({"scheduler_conf":{"async_queue_capacity":1.5}})",
+             R"({"scheduler_conf":{"async_queue_capacity":4294967296}})",
              R"({"transport_conf":{"default_mod":"SHM"}})",
              R"({"transport_conf":{"default_mode":2}})",
              R"({"transport_conf":{"default_mode":"INTRA"}})",

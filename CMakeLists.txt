@@ -89,6 +89,16 @@ if(BUILD_TESTING)
     target_link_libraries(cmw_test_croutine PRIVATE cmw)
     add_test(NAME croutine_regression COMMAND cmw_test_croutine)
 
+    add_executable(cmw_test_async tests/async_queue_test.cpp)
+    target_link_libraries(cmw_test_async PRIVATE cmw)
+    add_test(NAME async_default COMMAND cmw_test_async)
+    add_test(NAME async_small COMMAND cmw_test_async --small)
+    add_test(NAME async_first_shutdown COMMAND cmw_test_async --race)
+    set_tests_properties(async_default async_first_shutdown PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 20 RUN_SERIAL TRUE)
+    set_tests_properties(async_small PROPERTIES
+        ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/async" TIMEOUT 20 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_scheduler_affinity tests/scheduler_affinity_test.cpp)
     target_link_libraries(cmw_test_scheduler_affinity PRIVATE cmw)
     add_test(NAME classic_affinity COMMAND cmw_test_scheduler_affinity)

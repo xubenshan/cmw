@@ -1,5 +1,6 @@
 #include <iostream>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -56,6 +57,14 @@ void from_json(const json& j, ClassicConf& classic_conf) {
 
 void from_json(const json& j, SchedulerConf& scheduler_conf) {
     if (j.contains("policy")) j.at("policy").get_to(scheduler_conf.policy);
+    if (j.contains("async_queue_capacity")) {
+        const auto& capacity = j.at("async_queue_capacity");
+        if (!capacity.is_number_unsigned() || capacity.get<uint64_t>() == 0 ||
+            capacity.get<uint64_t>() > std::numeric_limits<uint32_t>::max()) {
+            throw std::invalid_argument("scheduler_conf.async_queue_capacity must be a positive uint32");
+        }
+        capacity.get_to(scheduler_conf.async_queue_capacity);
+    }
     if (j.contains("routine_num")) j.at("routine_num").get_to(scheduler_conf.routine_num);
     if (j.contains("default_proc_num")) j.at("default_proc_num").get_to(scheduler_conf.default_proc_num);
     if (j.contains("process_level_cpuset")) j.at("process_level_cpuset").get_to(scheduler_conf.process_level_cpuset);

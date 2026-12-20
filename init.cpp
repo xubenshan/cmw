@@ -39,6 +39,7 @@ void Clear() {
     if (GetState() == STATE_SHUTDOWN || GetState() == STATE_SHUTTING_DOWN) {
         return;
     }
+    TaskManager::CheckShutdownContext();
     SetState(STATE_SHUTTING_DOWN);
     TaskManager::CleanUp();
     scheduler::CleanUp();
