@@ -13,7 +13,7 @@ struct InnerThread {
     std::string name;
     std::string cpuset;
     std::string policy;
-    uint32_t prio = 0; // 默认值
+    int32_t prio = 0; // SCHED_OTHER 的 nice 值可以为负数
 };
 
 struct SchedulerConf {

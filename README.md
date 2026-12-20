@@ -97,7 +97,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 55 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 56 项 CTest 用例。
 
 ## 避障仿真
 
@@ -392,6 +392,27 @@ Node 的 RTPS 任务名沿用 `节点名_话题名`。普通 SHM 和零拷贝 SH
 
 这些数值决定多个协程同时就绪时的选择顺序。控制任务依赖规划结果，只有输入到达后才能执行。协程采用协作式调度，已经运行的回调需要返回或主动让出执行权。长时间阻塞的 I/O 会占用工作线程，也会推迟同组其他任务。
 
+### Classic 工作线程的 CPU 绑定与调度策略
+
+在进程配置的 `scheduler_conf.classic_conf.groups` 数组中，可以为控制任务设置独立的线程组。下面的示例假定当前 Linux 环境允许使用 CPU 1 和 3。先运行 `taskset -pc $$` 查看当前线程可用的 CPU，再按部署环境修改编号。
+
+```json
+{
+  "name": "control",
+  "processor_num": 2,
+  "affinity": "1to1",
+  "cpuset": "1,3",
+  "processor_policy": "SCHED_OTHER",
+  "processor_prio": 0,
+  "tasks": [{ "name": "controller", "prio": 12 }]
+}
+```
+
+- `range` 让组内所有工作线程共享整个 CPU 集合。省略 `affinity` 且指定 `cpuset` 时也按此处理。留空 CPU 集合时继承创建线程的绑定。
+- `1to1` 按 `cpuset` 顺序逐个绑定。上例两个工作线程分别绑定到 CPU 1 和 3。支持 `0-2,5` 这样的范围，重复编号按首次出现顺序去重。不同 CPU 数少于线程数时，整组保留继承的绑定并告警。无效列表不会部分应用。
+- `process_level_cpuset` 设置创建调度器的线程及其后续新线程继承的 CPU 集合。已经运行的其他线程不受影响。应用绑定后会读回实际掩码，如果内核只接受了部分 CPU，会告警并尝试恢复原掩码。
+- `processor_policy` 和 `processor_prio` 控制 Linux 工作线程。留空策略时保持系统默认值。`SCHED_OTHER` 使用 nice 值（−20 到 19），`SCHED_FIFO`、`SCHED_RR` 使用系统允许的实时优先级。实时设置超出权限时保留原策略并记录失败原因。可用 `ps -L -p <PID> -o tid,cls,rtprio,ni,psr` 检查线程策略，用 `taskset -pc <TID>` 核对允许的 CPU 集合。协程的 `tasks[].prio` 仍只在组内生效。
+
 ## 测试与性能评估
 
 ### 运行回归测试
@@ -405,7 +426,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 测试范围 | 主要检查内容 |
 | --- | --- |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
-| Classic 调度 | [调度器回归](tests/classic_scheduler_test.cpp)覆盖通知与挂起交错、并发唤醒、分组隔离、优先级、定时器、同名任务重建和关闭 |
+| Classic 调度 | [调度器回归](tests/classic_scheduler_test.cpp)覆盖通知与挂起交错、并发唤醒、分组隔离、优先级、定时器、同名任务重建和关闭。[线程配置测试](tests/scheduler_affinity_test.cpp)读回实际绑定、调度策略和优先级 |
 | SHM | [队列测试](tests/shm_queue_test.cpp)覆盖满队列、扩容、异常退出后重开和多写多读。[收发测试](tests/shm_delivery_test.cpp)覆盖跨进程慢读者、读者崩溃、同一发送端并发写入和晚加入 |
 | SHM 零拷贝 | [借用生命周期](tests/shm_zero_copy_test.cpp)覆盖取消、跨回调持有、乱序归还、扩容和两种模式共存。[跨进程测试](tests/shm_zero_copy_process_test.cpp)逐帧核对共享段 ID、偏移与图像内容，检查异常退出后的恢复 |
 | SHM 回调隔离 | [阻塞与退订测试](tests/shm_dispatch_isolation_test.cpp)检查慢通道满队列时其他通道仍能交付、解除阻塞后按序恢复、退订及关闭 |
@@ -416,7 +437,7 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 订阅队列 | [三种模式的四种队列策略](tests/node_queue_test.cpp)、精确丢弃统计、超时、退出唤醒和零拷贝借用归还。[同话题多订阅测试](tests/node_fanout_test.cpp)检查快慢订阅隔离、动态切换和等待队列溢出 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端、三种传输模式的 Node 端到端交付 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 42 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 43 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量 Classic 调度开销
 

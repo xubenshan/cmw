@@ -1,5 +1,4 @@
 
-#include <sched.h>
 #include <utility>
 
 #include <cmw/scheduler/scheduler.h>
@@ -65,25 +64,16 @@ bool Scheduler::NotifyTask(uint64_t crid){
 
 void Scheduler::ProcessLevelResourceControl() {
   std::vector<int> cpus;
-  ParseCpuset(process_level_cpuset_, &cpus);
-  cpu_set_t set;
-  CPU_ZERO(&set);
-  for (const auto cpu : cpus) {
-    CPU_SET(cpu, &set);
-  }
-  pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+  if (ParseCpuset(process_level_cpuset_, &cpus)) SetCurrentThreadAffinity(cpus);
 }
 
-void Scheduler::SetInnerThreadAttr(const std::string& name, std::thread* thr) {
-  if (thr != nullptr && inner_thr_confs_.find(name) != inner_thr_confs_.end()) {
-    auto th_conf = inner_thr_confs_[name];
-    auto cpuset = th_conf.cpuset;
-
-    std::vector<int> cpus;
-    ParseCpuset(cpuset, &cpus);
-    SetSchedAffinity(thr, cpus, "range");
-    SetSchedPolicy(thr, th_conf.policy, th_conf.prio);
-  }
+void Scheduler::SetInnerThreadAttr(const std::string& name, std::thread* thr, pid_t tid) {
+  const auto it = inner_thr_confs_.find(name);
+  if (!thr || it == inner_thr_confs_.end()) return;
+  const auto& config = it->second;
+  std::vector<int> cpus;
+  if (ParseCpuset(config.cpuset, &cpus)) SetSchedAffinity(thr, cpus, "range");
+  SetSchedPolicy(thr, config.policy, config.prio, tid);
 }
 
 void Scheduler::Shutdown() {

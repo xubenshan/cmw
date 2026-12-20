@@ -80,13 +80,18 @@ void SchedulerClassic::CreateProcessor(){
 
         std::vector<int> cpuset;
 
-        ParseCpuset(group.cpuset, &cpuset);
+        bool pin = ParseCpuset(group.cpuset, &cpuset);
+        if (pin && affinity == "1to1" && cpuset.size() < proc_num) {
+            AWARN << "Group " << group.name << " needs one CPU per worker in 1to1 mode"
+                  << ", keeping inherited affinity";
+            pin = false;
+        }
         // 根据proc_num数量创建Processor
         for(uint32_t i=0; i<proc_num; i++){
             auto proc = std::make_shared<Processor>();
             proc->BindContext(ctx);
 
-            SetSchedAffinity(proc->Thread(), cpuset, affinity, i);
+            if (pin) SetSchedAffinity(proc->Thread(), cpuset, affinity, i);
             SetSchedPolicy(proc->Thread(), processor_policy, processor_prio,
                      proc->Tid());
             processors_.emplace_back(proc);

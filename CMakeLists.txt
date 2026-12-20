@@ -89,6 +89,11 @@ if(BUILD_TESTING)
     target_link_libraries(cmw_test_croutine PRIVATE cmw)
     add_test(NAME croutine_regression COMMAND cmw_test_croutine)
 
+    add_executable(cmw_test_scheduler_affinity tests/scheduler_affinity_test.cpp)
+    target_link_libraries(cmw_test_scheduler_affinity PRIVATE cmw)
+    add_test(NAME classic_affinity COMMAND cmw_test_scheduler_affinity)
+    set_tests_properties(classic_affinity PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE)
+
     add_executable(cmw_test_classic tests/classic_scheduler_test.cpp)
     target_link_libraries(cmw_test_classic PRIVATE cmw)
     add_test(NAME classic_scheduler COMMAND cmw_test_classic)
