@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="590" viewBox="0 0 1080 590" role="img" aria-labelledby="title desc">
+  <title id="title">机器人通信中间件的发布订阅、底层传输与拓扑发现</title>
+  <desc id="desc">左列展示 Node 默认通过 RTPS 传输，订阅端分发数据并调度协程。中列展示直接使用 Transport 时可选 RTPS 或共享内存，再由接收回调处理。右列展示节点和端点如何通过独立的 RTPS 通道同步拓扑。</desc>
+  <defs>
+    <style>
+      text { font-family: "Noto Sans CJK SC","Microsoft YaHei","PingFang SC",sans-serif; text-anchor: middle; fill: #162e46 }
+      .heading { font-size: 24px; font-weight: 700 }
+      .label { font-size: 20px; font-weight: 600 }
+      .note { font-size: 17px; fill: #3f5369 }
+      .blue { fill: #174e9e }
+      .green { fill: #06645c }
+      .purple { fill: #65439a }
+      .box { fill: #fff; stroke-width: 1.5 }
+      .flow { fill: none; stroke-width: 2.5; stroke-linecap: round }
+    </style>
+    <marker id="data" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M1 1L7 4L1 7Z" fill="#3671c0"/>
+    </marker>
+    <marker id="direct" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M1 1L7 4L1 7Z" fill="#128679"/>
+    </marker>
+    <marker id="meta" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto-start-reverse">
+      <path d="M3 1.5L7 4L3 6.5Z" fill="#8057b5"/>
+    </marker>
+  </defs>
+  <rect width="1080" height="590" rx="18" fill="#fff"/>
+  <g transform="translate(10 10)">
+    <rect width="344" height="570" rx="14" fill="#edf4ff"/>
+    <text class="heading blue" x="172" y="43">Node 发布订阅</text>
+    <text class="note" x="172" y="73">业务代码只需提供消息和回调</text>
+    <g class="box" stroke="#adc9ef">
+      <rect x="18" y="98" width="308" height="84" rx="10"/>
+      <rect x="18" y="219" width="308" height="84" rx="10"/>
+      <rect x="18" y="340" width="308" height="84" rx="10"/>
+      <rect x="18" y="461" width="308" height="84" rx="10"/>
+    </g>
+    <g class="flow" stroke="#3671c0" marker-end="url(#data)">
+      <path d="M172 183v29"/><path d="M172 304v29"/><path d="M172 425v29"/>
+    </g>
+    <text class="label" x="172" y="133">Publisher</text>
+    <text class="note" x="172" y="161">发布消息，调用发送端</text>
+    <text class="label" x="172" y="254">Transport · RTPS</text>
+    <text class="note" x="172" y="282">从写端传到读端，按话题分发</text>
+    <text class="label" x="172" y="375">DataDispatcher</text>
+    <text class="note" x="172" y="403">写入各订阅者的队列并通知调度器</text>
+    <text class="label blue" x="172" y="496">Subscriber 回调</text>
+    <text class="note" x="172" y="524">协程取出消息，执行用户回调</text>
+  </g>
+  <g transform="translate(368 10)">
+    <rect width="344" height="570" rx="14" fill="#e7f7f4"/>
+    <text class="heading green" x="172" y="43">直接调用 Transport</text>
+    <text class="note" x="172" y="73">由调用方选择传输方式</text>
+    <g class="box" stroke="#99d4cb">
+      <rect x="18" y="98" width="308" height="84" rx="10"/>
+      <rect x="18" y="219" width="146" height="84" rx="10"/>
+      <rect x="180" y="219" width="146" height="84" rx="10"/>
+      <rect x="18" y="340" width="308" height="84" rx="10"/>
+      <rect x="18" y="461" width="308" height="84" rx="10"/>
+    </g>
+    <g class="flow" stroke="#128679">
+      <path d="M172 183v16M91 304v16h162v-16"/>
+      <g marker-end="url(#direct)">
+        <path d="M172 199H91v13"/><path d="M172 199h81v13"/>
+        <path d="M172 320v13"/><path d="M172 425v29"/>
+      </g>
+    </g>
+    <text class="label" x="172" y="133">Transmitter</text>
+    <text class="note" x="172" y="161">用 DataStream 序列化消息</text>
+    <text class="label green" x="91" y="254">RTPS</text>
+    <text class="note" x="91" y="282">Fast DDS</text>
+    <text class="label green" x="253" y="254">SHM</text>
+    <text class="note" x="253" y="282">共享内存</text>
+    <text class="label" x="172" y="375">Dispatcher</text>
+    <text class="note" x="172" y="403">按通道找到接收端</text>
+    <text class="label green" x="172" y="496">Receiver 回调</text>
+    <text class="note" x="172" y="524">可直接处理，也可接入调度器</text>
+  </g>
+  <g transform="translate(726 10)">
+    <rect width="344" height="570" rx="14" fill="#f4effc"/>
+    <text class="heading purple" x="172" y="43">拓扑发现</text>
+    <text class="note" x="172" y="73">独立同步节点和话题关系</text>
+    <g class="box" stroke="#cdb9e9">
+      <rect x="18" y="98" width="308" height="84" rx="10"/>
+      <rect x="18" y="219" width="308" height="84" rx="10"/>
+      <rect x="18" y="340" width="308" height="84" rx="10"/>
+      <rect x="18" y="461" width="308" height="84" rx="10"/>
+    </g>
+    <g class="flow" stroke="#8057b5" stroke-dasharray="4 4" marker-end="url(#meta)">
+      <path d="M172 183v29"/>
+      <path d="M172 310v23" marker-start="url(#meta)"/>
+      <path d="M172 431v23" marker-start="url(#meta)"/>
+    </g>
+    <text class="label" x="172" y="133">节点与通信端点</text>
+    <text class="note" x="172" y="161">创建或退出时登记角色信息</text>
+    <text class="label" x="172" y="254">TopologyManager</text>
+    <text class="note" x="172" y="282">NodeManager · ChannelManager</text>
+    <text class="label" x="172" y="375">独立的 RTPS 通道</text>
+    <text class="note" x="172" y="403">收发 JOIN 和 LEAVE 事件</text>
+    <text class="label purple" x="172" y="496">其他进程的拓扑管理器</text>
+    <text class="note" x="172" y="524">更新节点、发布者和订阅者索引</text>
+  </g>
+</svg>

@@ -1,93 +1,333 @@
-# cmw
-基于Cyberrt和fast-dds的中间件项目
+# 机器人通信中间件
 
-## Build
+机器人通信中间件（CMW）是一个面向 Linux 机器人系统的 C++14 发布订阅框架。它参考了 CyberRT 的节点与协程设计，支持通过 Fast DDS 的实时发布订阅协议（RTPS）和共享内存（SHM）传递消息。感知、规划和控制模块按话题交换数据，框架负责发现通信端点、传输数据和调度订阅回调。
 
-The project requires a C++14 compiler, CMake 3.16 or newer, and Fast DDS.
-The default Fast DDS prefix is `/opt/ros/jazzy`; override it when necessary:
+仓库提供了一个可以直接运行的避障仿真。当模拟传感器报告前方 **0.6 米** 有障碍物时，感知模块标记障碍，规划模块将目标速度设为零，控制模块发出停车指令。你可以跟踪同一帧数据经过的四个话题，检查指令是否正确，并测量从采样到执行的延迟。
+
+[项目架构](#项目架构) · [快速开始](#快速开始) · [避障仿真](#避障仿真) · [发布与订阅](#发布与订阅) · [通信与调度配置](#通信与调度配置) · [测试与性能评估](#测试与性能评估) · [常见问题](#常见问题) · [源码导航](#源码导航)
+
+## 项目架构
+
+![左列为 Node 发布订阅与协程调度，中列为直接使用 Transport 的 RTPS 或共享内存传输，右列为独立的拓扑发现流程](doc/image/cmw-architecture.svg)
+
+图中每列从上往下读。左列的 `Node` 使用中列的 `Transport` 传递业务消息，右列的拓扑管理器独立维护节点和话题的关系。
+
+| 入口 | 适用场景 | 框架负责的工作 | 运行示例 |
+| --- | --- | --- | --- |
+| `Node` | 编写传感器节点、规划模块等业务代码 | 注册节点和端点，默认通过 RTPS 收发，在协程中执行订阅回调 | [双订阅者测试](tests/node_test.cpp) |
+| `Transport` | 显式选择传输方式、测量通信开销或自行组织处理流程 | 创建发送端和接收端，通过 RTPS 或共享内存传输，触发接收回调 | [跨进程通信测试](tests/transport_process_test.cpp)、[避障仿真](demo/robot_pipeline.cpp) |
+| `TopologyManager` | 查询某个话题由谁发布、有哪些订阅者 | 通过独立的 RTPS 通道同步节点与端点的加入和离开事件 | [拓扑发现测试](tests/topology_test.cpp) |
+
+### 一条消息如何到达订阅回调
+
+以一个节点发布测距数据、另一个节点订阅为例。
+
+1. **创建端点。** `CreateNode` 注册节点。发布者和订阅者按话题名建立端点，`RoleAttributes` 记录节点、进程、通道 ID 和服务质量（QoS）等信息。
+2. **发布消息。** `Publisher::Publish` 在调用线程把消息交给 `Transmitter`。默认的 RTPS 发送端使用 `DataStream` 序列化消息，再通过 Fast DDS 写出。
+3. **按话题分发。** 接收端的 `RtpsDispatcher` 根据通道找到对应的 `Receiver`。同一进程中，话题和消息类型相同、QoS 兼容的订阅者可以复用底层接收端。
+4. **唤醒订阅任务。** `DataDispatcher` 将消息放入各订阅者自己的 `ChannelBuffer`，由 `DataNotifier` 通知调度器。每个订阅者可以设置独立的待处理队列长度。
+5. **执行回调。** Classic 调度器选择就绪协程，`DataVisitor` 取出消息。`Subscriber` 先把消息存入本地历史缓存 `Blocker`，再执行用户传入的回调。
+
+直接使用 `Transport` 时，流程可以在第 3 步的接收回调结束。需要异步处理时，调用方可以像避障仿真那样，把接收回调与 `DataDispatcher`、协程任务连接起来。
+
+### 拓扑发现与消息交付
+
+`NodeManager` 维护节点信息，`ChannelManager` 维护发布者、订阅者及其连接关系。端点加入或离开时，管理器通过独立的 RTPS 参与者同步 `JOIN`、`LEAVE` 事件。业务消息直接经过传输层，拓扑管理器不转发消息内容。
+
+启动时要区分三个状态。`HasSubscriber()` 表示拓扑中已有订阅者，`Publish()` 返回成功表示本次发送调用成功，只有订阅回调收到对应的消息才能确认应用已收到数据。DDS 端点匹配需要时间，因此[节点测试](tests/node_test.cpp)会先发探测帧，等两个订阅者都收到后再校验正式序号。
+
+## 快速开始
+
+项目使用 CMake 3.16 及以上版本、支持 C++14 的编译器、Fast DDS、Fast CDR、foonathan_memory 和 UUID 开发库。协程上下文切换提供 x86-64 与 AArch64 两套汇编实现。以下命令面向 Ubuntu 24.04，批量基准和部分测试还需要 Python 3。
+
+### 1. 准备依赖并获取代码
+
+如果使用 Ubuntu 系统软件包，可以按[持续集成配置](.github/workflows/ci.yml)安装依赖。
 
 ```bash
-cmake -S . -B build -DFASTDDS_PREFIX=/path/to/fastdds
-cmake --build build -j
+sudo apt-get update
+sudo apt-get install -y git cmake g++ python3 uuid-dev \
+  libfastcdr-dev libfastrtps-dev libfoonathan-memory-dev
+```
+
+如果已经安装 ROS 2 Jazzy 并包含上述 Fast DDS 相关依赖，可以直接使用 `/opt/ros/jazzy` 下的库。CMW 核心库可独立运行，只有可选的 ROS 2 对照基准会使用 `rclcpp`。
+
+```bash
+git clone https://github.com/xubenshan/cmw.git cmw
+cd cmw
+```
+
+保留源码目录名 `cmw`。项目使用 `#include <cmw/...>` 形式的头文件路径，CMake 会把源码目录的上一级加入头文件搜索路径。
+
+### 2. 配置并编译
+
+使用系统软件包时，执行以下配置命令。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTDDS_PREFIX=/usr
+```
+
+使用 ROS 2 Jazzy 自带的依赖时，改用下面这条配置命令。`/opt/ros/jazzy` 也是项目的默认搜索前缀。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTDDS_PREFIX=/opt/ros/jazzy
+```
+
+选定一种配置后，编译并运行。后续命令都从 `cmw` 源码根目录执行。
+
+```bash
+cmake --build build -j4
+export CMW_PATH="$PWD"
+./build/cmw_robot_pipeline
 ctest --test-dir build --output-on-failure
 ```
 
-## Benchmark
+`CMW_PATH` 指向包含 `conf/` 的源码根目录。新开终端后需要重新设置。旧版 CTest 如不支持 `--test-dir`，可执行 `(cd build && ctest --output-on-failure)`。
 
-Build the local serialization benchmark with the default configuration and run:
+### 3. 检查运行结果
 
-```bash
-./build/cmw_benchmark_serialize
+仿真正常结束时会打印一行以 `robot_pipeline` 开头的统计。下面摘录一次运行中可以复核的字段，换行便于阅读。
+
+```text
+robot_pipeline scans=50 obstacles=50 plans=50 commands=50
+moving=40 stops=10 position_m=0.4 period_ms=20
+mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
+priorities=4,8,12
 ```
 
-The benchmark reports P50, P99, and maximum serialization round-trip latency.
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 23 项 CTest 用例。
 
-The transport benchmark uses separate publisher and subscriber processes by
-default. Use `--mode local` for a same-process run. See the
-[benchmark guide](doc/transport_benchmark.md) for metric definitions,
-slow consumers, two-host RTPS, and the optional ROS 2 Fast DDS comparison.
+## 避障仿真
+
+[仿真程序](demo/robot_pipeline.cpp)在一个进程内模拟传感器、感知、规划、控制和底盘。四个话题均显式使用 RTPS，运行时会在下表的话题名后追加 `/<进程号>`，以区分不同运行实例。
+
+| 话题 | 消息类型 | 发送方 → 接收方 | 这一帧发生了什么 |
+| --- | --- | --- | --- |
+| `/sim/scan` | `LaserScan` | 传感器 → 感知 | 每 5 帧出现一次距离 0.6 m 的障碍物，其余帧距离为 2.0 m |
+| `/sim/obstacle` | `Obstacle` | 感知 → 规划 | 最近障碍物距离小于 1.0 m 时，`detected` 为真 |
+| `/sim/plan` | `MotionPlan` | 规划 → 控制 | 有障碍时目标速度为 0，无障碍时为 0.8 m/s |
+| `/sim/cmd_vel` | `VelocityCommand` | 控制 → 模拟底盘 | 将速度限制在 0.5 m/s 以内，底盘检查指令并累计位移 |
+
+**为什么最终位移是 0.4 米？** 50 帧中有 10 帧停车，其余 40 帧按 0.5 m/s 行驶。模拟底盘按固定的 20 ms 步长积分，得到 `40 × 0.5 × 0.02 = 0.4 m`。
+
+每一帧都携带序号和最初的采样时间戳。程序发出一帧后，最多等待 2 秒接收对应速度指令，再继续下一帧。`mean_period_ms` 是实测平均采样间隔，`mean_latency_us` 是从采样到模拟底盘收到指令的平均耗时。这个示例验证处理顺序和控制逻辑，无法据此推断真实硬件上的实时性或持续吞吐能力。
+
+## 发布与订阅
+
+要直接体验 `Node` 接口，可以运行 `CMW_PATH="$PWD" ./build/cmw_test_node`。该测试创建一个发布者和两个订阅者，先让两者各收到 16 条消息，再关闭其中一个，确认另一个可以继续收到后续 4 条消息。
+
+### 编写一个测距示例
+
+下面的程序在同一进程创建两个节点，通过 `/demo/range_mm` 发送以毫米为单位的模拟距离。在 `cmw/` 的上一级目录新建 `range_demo/`，将代码保存为 `range_demo/main.cpp`。
+
+```cpp
+#include <cmw/init.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <thread>
+
+bool SendRange() {
+    auto sensor = hnu::cmw::CreateNode("range_sensor");
+    auto monitor = hnu::cmw::CreateNode("range_monitor");
+    auto received = std::make_shared<std::atomic<bool>>(false);
+    auto sub = monitor->CreateSubscriber<std::uint64_t>(
+        "/demo/range_mm", [received](const std::shared_ptr<std::uint64_t>& mm) {
+            if (*mm == 600) {
+                received->store(true);
+            }
+        });
+    auto pub = sensor->CreatePublisher<std::uint64_t>("/demo/range_mm");
+    if (!sub || !pub) {
+        return false;
+    }
+
+    // 在端点匹配期间重复发送同一测量值，最多尝试 60 次。
+    for (int i = 0; i < 60 && !received->load(); ++i) {
+        if (!pub->Publish(std::uint64_t{600})) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return received->load();
+}
+
+int main() {
+    if (!hnu::cmw::Init("range_demo")) {
+        return 1;
+    }
+    const bool ok = SendRange();
+    hnu::cmw::Clear();
+    std::cout << (ok ? "收到距离 600 mm" : "测距消息交付失败") << std::endl;
+    return ok ? 0 : 1;
+}
+```
+
+在 `range_demo/CMakeLists.txt` 中引入本仓库的 `cmw` 静态库目标。
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(range_demo LANGUAGES CXX ASM)
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_subdirectory(../cmw cmw-build EXCLUDE_FROM_ALL)
+add_executable(range_demo main.cpp)
+target_link_libraries(range_demo PRIVATE cmw)
+```
+
+在 `cmw/` 目录中编译并运行示例。下面使用 Jazzy 的依赖路径，使用系统包时把前缀改为 `/usr`。
 
 ```bash
-export CMW_PATH=$PWD
-./build/cmw_benchmark_transport shm
-./build/cmw_benchmark_transport rtps
-./build/cmw_benchmark_transport rtps --size 1024 --count 1000 --rate 100 --strict
+cmake -S ../range_demo -B ../range_demo/build -DCMAKE_BUILD_TYPE=Release \
+  -DFASTDDS_PREFIX=/opt/ros/jazzy
+cmake --build ../range_demo/build --target range_demo -j4
+CMW_PATH="$PWD" ../range_demo/build/range_demo
+```
+
+成功时终端会显示 `收到距离 600 mm`。节点、发布者和订阅者对象随 `SendRange` 返回而析构，随后 `Clear()` 清理全局资源。示例反复发送的是同一个传感器读数。对于执行动作的指令，应根据业务设计序号、确认和去重机制，避免重复执行。
+
+### 定义自己的消息
+
+`DataStream` 支持整数、浮点数、字符串、常用容器和自定义类型。需要同时传递帧号与测量值时，可以继承 `Serializable`，用 `SERIALIZE` 声明字段及其编码顺序。
+
+```cpp
+#include <cmw/serialize/data_stream.h>
+#include <cmw/serialize/serializable.h>
+#include <cstdint>
+
+using hnu::cmw::serialize::DataStream;
+
+struct RangeSample : public hnu::cmw::serialize::Serializable {
+    std::uint64_t sequence = 0;
+    float distance_m = 0.0F;
+
+    SERIALIZE(sequence, distance_m)
+};
+```
+
+收发两端都应使用 `RangeSample` 作为模板参数，并保持字段类型和顺序一致。新增或调整字段时应同步更新两端并验证兼容性。项目对旧版拓扑消息单独实现了兼容读取，缺少 `channel_id` 时会根据话题名恢复该值，这一处理只适用于拓扑协议。
+
+## 通信与调度配置
+
+### 如何选择传输方式
+
+| 方式 | 适用范围 | 传输过程 | 使用要点 |
+| --- | --- | --- | --- |
+| RTPS | 同进程、同机跨进程、网络可达的跨机通信 | 使用 Fast DDS 的 RTPS 接口，通过写端与读端收发序列化数据 | `Node` 默认使用此路径。跨机运行时设置 `CMW_IP` 并确认双方可以完成发现 |
+| SHM | 同一台主机上可以共享内存段的进程 | 发送端写入共享内存块，通知接收端按通道和块索引读取 | 两端都要在 `Transport` 接口中显式选择 `OptionalMode::SHM`。当前实现仍包含序列化和内存拷贝 |
+
+`Node` 目前不会根据节点位置自动切换到 SHM。直接使用底层接口时，分别调用 `CreateTransmitter<T>` 与 `CreateReceiver<T>`，为两端设置一致的话题名、通道 ID、消息类型和传输模式。完整初始化与退出流程见[跨进程通信测试](tests/transport_process_test.cpp)。
+
+### QoS 与订阅队列
+
+消息从发送端到回调会经过不同层次的缓存。遇到漏帧时，应先确认是哪一层来不及处理。
+
+| 配置项 | 作用 | 调整时要注意什么 |
+| --- | --- | --- |
+| `reliability` | `RELIABLE` 使用可靠传输机制，`BEST_EFFORT` 允许尽力交付 | 即使采用可靠传输，有限的历史缓存和应用队列仍可能淘汰旧消息 |
+| `durability` | `VOLATILE` 不为晚加入者回放历史。`TRANSIENT_LOCAL` 可在写端存活期间回放保留的样本 | `VOLATILE` 写端可在所有读端确认后释放样本。回放历史状态时，应检查数据是否仍然有效 |
+| `history` 与 `depth` | `KEEP_LAST` 按深度保留最近的样本，`KEEP_ALL` 不按深度淘汰样本 | 高频、大载荷话题应估算内存占用。订阅者的本地 `Blocker` 也使用 `depth` 初始化历史容量 |
+| `pending_queue_size` | 控制订阅协程尚未处理的消息队列 | 默认值为 1。处理较慢时可能跳过旧帧，增大队列也会增加排队延迟 |
+| `msg_size` | 提供 RTPS 初始缓存大小提示 | 写入时按实际序列化长度申请空间，较大的消息可以扩容 |
+
+[通用 QoS 配置](config/qos_profile.h)默认为 `KEEP_LAST`、深度 2、`RELIABLE`、`VOLATILE`。显式创建 [`SubscriberConfig`](node/node_channel_impl.h) 时，其构造函数把历史深度设为 1。进程内同一话题复用 RTPS 读端，如果后续订阅者要求的可靠性或持久性与已有读端冲突，创建会失败。
+
+### 协程如何调度
+
+[全局配置](conf/cmw.pb.conf)使用 JSON 格式。`routine_num` 设为 100，用于初始化协程上下文池。`default_proc_num` 设为 16，用于没有专用调度配置时的默认工作线程组。
+
+自定义调度时，在首次创建调度器之前调用 `GlobalData::Instance()->SetProcessGroup(...)`，并在 `$CMW_PATH/conf/` 下放置同名的 `.conf` 文件。当前应选择 `classic` 策略，并配置至少一个有工作线程的任务组。调度器工厂会先在当前目录的 `conf/` 下查找策略，Classic 从 `$CMW_PATH/conf/` 读取任务组，注意避免两处存在内容不同的同名配置。
+
+[仿真配置](conf/robot_pipeline.conf)将三个任务放在同一组，分配一个使用 `SCHED_OTHER` 策略的工作线程。Classic 调度器在组内从 19 到 0 检查优先级，优先执行已就绪且数值较大的任务。
+
+| 任务名 | 职责 | 协程优先级 |
+| --- | --- | --- |
+| `perception` | 判断前方是否有障碍物 | 4 |
+| `planner` | 计算目标速度 | 8 |
+| `controller` | 限速并生成控制指令 | 12 |
+
+这些数值决定多个协程同时就绪时的选择顺序。控制任务依赖规划结果，只有输入到达后才能执行。协程采用协作式调度，已经运行的回调需要返回或主动让出执行权。长时间阻塞的 I/O 会占用工作线程，也会推迟同组其他任务。
+
+## 测试与性能评估
+
+### 运行回归测试
+
+```bash
+ctest --test-dir build --output-on-failure
+ctest --test-dir build -R 'node_delivery|robot_pipeline' --output-on-failure
+ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-failure
+```
+
+| 测试范围 | 主要检查内容 |
+| --- | --- |
+| 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
+| SHM 和 RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。RTPS 还测试序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 消息 |
+| 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
+| 节点与仿真 | 同一话题的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
+| 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
+
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 17 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+
+### 测量传输性能
+
+```bash
+export CMW_PATH="$PWD"
+./build/cmw_benchmark_serialize
+./build/cmw_benchmark_transport shm --mode process --size 1024 --rate 100 --count 100 --strict
+./build/cmw_benchmark_transport rtps --mode process --size 1024 --rate 100 --count 100 --strict
 python3 benchmark/run_transport_matrix.py --output build/transport.csv
 ```
 
-The matrix writes a new CSV file and preserves existing results. Inspect
-`delivery_status`, `received`, `lost`, `duplicates`, and `out_of_order` for
-each completed run. The default load test reports partial delivery. Use
-`--strict` on a single run to fail on any delivery anomaly.
+- 序列化基准报告一次编码和解码往返的 P50、P99 和最大耗时。
+- 传输基准直接调用 `Transport`，测量从发布到接收回调的耗时。`process` 表示收发位于两个进程，`local` 表示位于同一进程。两者都不包含完整的 `Node` 订阅协程路径。
+- 批量脚本默认运行 10 组，添加 `--full` 可运行 240 组。输出文件必须是新文件，再次运行时请换一个文件名。
 
-The standalone robot pipeline demonstrates a sensor-to-control chain using
-`/sim/scan`, `/sim/obstacle`, `/sim/plan`, and `/sim/cmd_vel` topics:
+**先检查交付情况，再比较延迟。** CSV 的 `run_status` 表示程序是否执行成功，`delivery_status` 表示消息是否完整交付。`expected` 为发送数乘以消费者数，`received` 按消费者和序号去重。还应检查 `lost`、`duplicates` 和 `out_of_order`。延迟分位数只统计有效交付的样本。单次运行加上 `--strict`，遇到丢失、重复或乱序会返回非零状态。
 
-```bash
-CMW_PATH=$PWD ./build/cmw_robot_pipeline
-```
+### 大消息复测示例
 
-The pipeline prints the number of processed messages and the latest end-to-end
-latency. It uses unique topic names per process so repeated runs do not reuse
-transient DDS history.
+下面是一组同机跨进程的 RTPS 对照实验。环境为 Ubuntu 24.04、AArch64、Fast DDS 2.14.6、Release 构建。每组以 100 Hz 为目标频率发送 20 条消息，使用一个消费者，发送完成后最多再等 1 秒。先运行上面的快速矩阵，再用下方命令单独复测。表中列出各次实验的有效交付数与预期交付数。
 
-## Architecture
-
-```text
-Node / Publisher / Subscriber API
-                |
-       discovery + scheduler
-                |
-       Transport / Dispatcher
-          /              \
-   Shared memory        RTPS/DDS
-```
-
-## RTPS behavior and regression tests
-
-The data and discovery writers request buffers using the serialized length.
-`QosProfile::msg_size` is an initial allocation hint. Larger messages can grow
-the cache. Discovery packets append `channel_id` to the old field list. For
-legacy discovery packets the receiver derives the ID from the channel name.
-
-The RTPS endpoint and its discovery record use the same reliability and
-durability policies. A process shares one reader per channel. Requesting
-incompatible reliability or durability for that reader fails. A
-`TRANSIENT_LOCAL` writer retains the last `depth` samples with `KEEP_LAST`
-and all samples with `KEEP_ALL` for its lifetime. Use a bounded history for
-high-rate topics. A `VOLATILE` writer does not replay old samples.
-
-CTest checks cross-process SHM and RTPS delivery, including 254-, 255-, and
-256-byte serialized samples, embedded zeros, and a 1 MiB payload in reliable
-mode. It also checks discovery JOIN/LEAVE across processes, both discovery
-formats, QoS mapping, late joins, delivery to two local subscribers, timeout
-and early-exit cleanup, SHM boundaries, the robot pipeline and benchmark
-accounting. All checks also run with `NDEBUG` enabled. Python 3 enables the
-loopback test for the two standalone benchmark roles. Turning
-`CMW_BUILD_BENCHMARKS` off leaves the core regression tests available.
-The transport tests run serially with a timeout. To repeat the RTPS and discovery
-tests, run
+| 业务载荷 | 快速矩阵，深度 2 | 单独复测，深度 2 | 单独复测，深度 32 |
+| --- | --- | --- | --- |
+| 1 MiB | 8 / 20 | 3 / 20 | 20 / 20 |
+| 4 MiB | 2 / 20 | 3 / 20 | 20 / 20 |
 
 ```bash
-ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-failure
+for size in 1048576 4194304; do
+  for depth in 2 32; do
+    ./build/cmw_benchmark_transport rtps --mode process \
+      --size "$size" --count 20 --rate 100 --depth "$depth"
+  done
+done
 ```
+
+这一轮增大历史深度后收齐了消息，代价是需要给历史数据预留更多内存。短测结果会随负载变化，单次对照无法确定全部漏收原因，也不能保证其他机器或持续负载下的交付率。更多参数、慢消费者实验、跨机时钟要求和 ROS 2 对照步骤见[通信基准指南](doc/transport_benchmark.md)。
+
+## 常见问题
+
+| 现象 | 排查方法 |
+| --- | --- |
+| 编译时找不到 `cmw/...` | 检查源码目录是否名为 `cmw`，以及接入工程是否链接了 `cmw` 目标 |
+| 找不到 Fast DDS 头文件或链接库 | 核对 `FASTDDS_PREFIX` 和 `build/CMakeCache.txt` 中实际找到的头文件与库。切换安装来源时，使用新的构建目录重新配置 |
+| 仿真提示设置 `CMW_PATH` | 在源码根目录执行 `export CMW_PATH="$PWD"`，确认 `conf/cmw.pb.conf`、`conf/robot_pipeline.conf` 均可读取 |
+| 能查到订阅者，首条消息却没有收到 | 检查 DDS 匹配与 QoS，先用可重复的探测消息验证回调，再发送正式数据 |
+| 低频正常，高频出现跳帧 | 记录帧号和回调耗时，逐项调整发布频率、DDS 历史深度和订阅待处理队列。SHM 还需留意慢消费者读取前数据块已被复用的情况 |
+| 同机可通信，跨机收不到 | RTPS 默认使用 `127.0.0.1`。在两端分别把 `CMW_IP` 设为各自可达的网卡地址，检查网络能否传递发现流量与业务数据。回环测试只验证本机收发 |
+
+## 源码导航
+
+阅读代码时，可以从 [`tests/node_test.cpp`](tests/node_test.cpp) 的 `CheckNodeDelivery()` 跟踪一次发布与订阅，再对照 [`demo/robot_pipeline.cpp`](demo/robot_pipeline.cpp) 的 `Stage` 和 `RunPipeline()`，查看如何把传输、数据分发和协程调度组合起来。
+
+| 模块 | 关键源码 | 相关文档 |
+| --- | --- | --- |
+| 生命周期与节点 | [初始化与清理](init.cpp)、[Node](node/node.h)、[Publisher](node/publisher.h)、[Subscriber](node/subscriber.h) | [节点交付测试](tests/node_test.cpp) |
+| 拓扑发现 | [TopologyManager](discovery/topology_manager.h)、[ChannelManager](discovery/specific_manager/channel_manager.cpp) | [拓扑管理](doc/topology.md) |
+| 消息编码 | [DataStream](serialize/data_stream.h)、[Serializable](serialize/serializable.h) | [序列化设计](doc/serialize.md) |
+| 传输与分发 | [Transport](transport/transport.h)、[RTPS 写端](transport/rtps/serialized_writer.cpp)、[共享内存段](transport/shm/segment.cpp) | [传输层](doc/transport.md)、[Fast RTPS](doc/fastrtps.md) |
+| 数据缓存 | [DataDispatcher](data/data_dispatcher.h)、[DataVisitor](data/data_visitor.h)、[Blocker](blocker/blocker.h) | [订阅端接收与分发](node/subscriber_base.h) |
+| 任务调度 | [Classic 调度策略](scheduler/policy/scheduler_classic.cpp)、[CRoutine](croutine/croutine.cpp) | [调度器](doc/scheduler.md)、[协程](doc/croutine.md) |
+| 测试与基准 | [测试用例](tests/)、[传输基准](benchmark/transport_benchmark.cpp)、[批量脚本](benchmark/run_transport_matrix.py) | [指标定义和实验方法](doc/transport_benchmark.md) |
