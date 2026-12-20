@@ -66,6 +66,10 @@ void Participant::CreateFastRtpsParticipant(
       // 默认是udp
       RTPSParticipantAttributes PParam;
 
+      // Large samples arrive as bursts of UDP fragments. Request room for a
+      // 4 MiB burst per receive socket, subject to the host's socket limits.
+      PParam.listenSocketBufferSize = 4u * 1024 * 1024;
+
       PParam.builtin.use_WriterLivelinessProtocol  = true;
       PParam.builtin.discovery_config.use_SIMPLE_EndpointDiscoveryProtocol = true;
       PParam.builtin.discovery_config.discoveryProtocol = eprosima::fastrtps::rtps::DiscoveryProtocol::SIMPLE;

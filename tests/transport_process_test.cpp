@@ -1,4 +1,5 @@
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -33,6 +34,7 @@ using hnu::cmw::transport::Transport;
 using Sizes = std::vector<size_t>;
 constexpr int kEarlyExit = 23;
 constexpr uint8_t kReady = 255;
+constexpr uint8_t kResume = 254;
 
 struct TransportMessage : public Serializable {
     uint64_t sequence = 0;
@@ -54,6 +56,8 @@ RoleAttributes MakeAttributes(const std::string& channel, const std::string& sce
     RoleAttributes attr{};
     if (scenario == "best-effort") {
         attr.qos_profile.reliability = hnu::cmw::config::RELIABILITY_BEST_EFFORT;
+    } else if (scenario == "backpressure") {
+        attr.qos_profile.depth = 1;
     }
     attr.channel_name = channel;
     attr.channel_id = GlobalData::RegisterChannel(channel);
@@ -65,7 +69,7 @@ RoleAttributes MakeAttributes(const std::string& channel, const std::string& sce
     return attr;
 }
 
-// Only acknowledgements travel over this socket. All data must go through CMW.
+// Only control bytes travel over this socket. All data must go through CMW.
 bool Acknowledge(int fd, uint8_t sequence) {
     return send(fd, &sequence, 1, MSG_NOSIGNAL) == 1;
 }
@@ -99,20 +103,60 @@ int ChildSend(int fd, OptionalMode mode, const std::string& channel,
         return 5;
     }
 
-    for (uint64_t sequence = 0; sequence <= sizes.size(); ++sequence) {
+    auto publish = [&](uint64_t sequence) {
         auto message = std::make_shared<TransportMessage>();
         message->sequence = sequence;
         message->payload = Payload(sequence, sizes);
-        // Only the discovery probe may be retried. Lost test data must fail.
-        int attempts = sequence == 0 ? 80 : 1;
-        int ack;
-        do {
-            if (!transmitter->Transmit(message)) {
+        return transmitter->Transmit(message);
+    };
+
+    // Only the discovery probe may be repeated after a successful write.
+    int ack = -ETIMEDOUT;
+    for (int i = 0; i < 80 && ack == -ETIMEDOUT; ++i) {
+        if (!publish(0)) return 6;
+        ack = WaitForAck(fd, 50);
+    }
+    if (ack != 0) return 7;
+
+    if (scenario == "large-burst") {
+        // Do not pace writes with application ACKs. Force multiple fragmented
+        // samples through a window much smaller than the burst.
+        for (size_t i = 1; i <= sizes.size(); ++i) {
+            if (!publish(i)) {
+                std::cerr << "Burst write failed at sequence " << i << '\n';
                 return 6;
             }
-            ack = WaitForAck(fd, sequence == 0 ? 50 : 2000);
-        } while (ack == -ETIMEDOUT && --attempts > 0);
-        if (ack != static_cast<int>(sequence)) {
+        }
+        for (size_t i = 1; i <= sizes.size(); ++i) {
+            if (WaitForAck(fd, 2000) != static_cast<int>(i)) {
+                std::cerr << "Missing burst acknowledgement for sequence " << i << '\n';
+                return 7;
+            }
+        }
+        return 0;
+    }
+
+    size_t next = 1;
+    if (scenario == "backpressure") {
+        if (!publish(1) || WaitForAck(fd, 2000) != 1) return 7;
+        // The first callback is now blocked. Depending on when RTPS ACKed
+        // sample 1, the depth-one window can accept at most one more sample.
+        next = 2;
+        const auto start = std::chrono::steady_clock::now();
+        while (next <= 3 && publish(next)) ++next;
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (!Acknowledge(fd, kResume) || next > 3 ||
+            elapsed < std::chrono::milliseconds(500) || elapsed > std::chrono::seconds(3)) {
+            std::cerr << "expected a bounded wait for a blocked reader\n";
+            return 8;
+        }
+        if (next == 3 && WaitForAck(fd, 2000) != 2) return 7;
+        // Resume the normal sequence below, starting with the rejected write.
+    }
+
+    for (size_t sequence = next; sequence <= sizes.size(); ++sequence) {
+        if (!publish(sequence)) return 6;
+        if (WaitForAck(fd, 2000) != static_cast<int>(sequence)) {
             std::cerr << "Missing acknowledgement for sequence " << sequence << '\n';
             return 7;
         }
@@ -125,8 +169,15 @@ int ChildSend(int fd, OptionalMode mode, const std::string& channel,
 
 int RunProcessTransportTest(const std::string& name, const std::string& scenario) {
     const auto mode = name == "shm" ? OptionalMode::SHM : OptionalMode::RTPS;
-    Sizes sizes{17, 255, 1024, 4096, 32};
-    if (mode == OptionalMode::RTPS) {
+    Sizes sizes;
+    if (scenario == "large-burst") {
+        for (int i = 0; i < 10; ++i) {
+            sizes.push_back(1024 * 1024);
+            sizes.push_back(4 * 1024 * 1024);
+        }
+    } else if (scenario == "backpressure") {
+        sizes = {64, 64, 64, 64};
+    } else if (mode == OptionalMode::RTPS) {
         // The encoded sequence, type tags and string length add 16 bytes.
         // Straddle the original 255-byte allocation and then reuse large buffers.
         sizes = {17, 238, 239, 240, 255, 1024, 4096};
@@ -135,6 +186,8 @@ int RunProcessTransportTest(const std::string& name, const std::string& scenario
             sizes.push_back(1024 * 1024);
         }
         sizes.push_back(32);
+    } else {
+        sizes = {17, 255, 1024, 4096, 32};
     }
     const auto channel = "/cmw/test/process/" + name + "/" + std::to_string(getpid());
     int sockets[2];
@@ -177,6 +230,10 @@ int RunProcessTransportTest(const std::string& name, const std::string& scenario
         if (!Acknowledge(fd, expected)) {
             valid = false;
             return;
+        }
+        if (scenario == "backpressure" && expected == 1 &&
+            WaitForAck(fd, 4000) != kResume) {
+            valid = false;
         }
         ++expected;
     };
@@ -227,8 +284,10 @@ int main(int argc, char** argv) {
     const std::string scenario = argc >= 3 ? argv[2] : "";
     if (argc > 3 || (name != "shm" && name != "rtps") ||
         (argc == 3 && scenario != "early-exit" && scenario != "timeout" &&
-         !(name == "rtps" && scenario == "best-effort"))) {
-        std::cerr << "usage: transport_process_test <shm|rtps> [early-exit|timeout|best-effort]\n";
+         !(name == "rtps" && (scenario == "best-effort" || scenario == "large-burst" ||
+                              scenario == "backpressure")))) {
+        std::cerr << "usage: transport_process_test <shm|rtps> "
+                     "[early-exit|timeout|best-effort|large-burst|backpressure]\n";
         return 1;
     }
     return RunProcessTransportTest(name, scenario);

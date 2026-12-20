@@ -101,6 +101,10 @@ if(BUILD_TESTING)
     endforeach()
     add_test(NAME transport_rtps_best_effort
         COMMAND cmw_test_transport_process rtps best-effort)
+    add_test(NAME transport_rtps_large_burst
+        COMMAND cmw_test_transport_process rtps large-burst)
+    add_test(NAME transport_rtps_backpressure
+        COMMAND cmw_test_transport_process rtps backpressure)
 
     add_executable(cmw_test_topology tests/topology_test.cpp)
     target_link_libraries(cmw_test_topology PRIVATE cmw)
@@ -133,7 +137,8 @@ if(BUILD_TESTING)
     set_tests_properties(data_stream_regression croutine_regression
         transport_shm_process transport_shm_timeout transport_shm_early_exit
         transport_rtps_process transport_rtps_timeout transport_rtps_early_exit
-        transport_rtps_best_effort topology_serialization topology_process
+        transport_rtps_best_effort transport_rtps_large_burst transport_rtps_backpressure
+        topology_serialization topology_process
         rtps_qos rtps_late_join node_delivery robot_pipeline transport_stats shm_segment PROPERTIES
         ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR}"
         TIMEOUT 15

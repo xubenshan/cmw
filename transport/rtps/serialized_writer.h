@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <fastrtps/rtps/common/WriteParams.h>
@@ -30,13 +31,18 @@ class SerializedWriter final : private eprosima::fastrtps::rtps::WriterListener 
              eprosima::fastrtps::rtps::WriteParams params = {});
 
  private:
+  void CloseLocked();
   void onWriterChangeReceivedByAll(
       eprosima::fastrtps::rtps::RTPSWriter* writer,
       eprosima::fastrtps::rtps::CacheChange_t* change) override;
 
+  // An ACK wait temporarily releases the Fast DDS history lock. Keep the
+  // writer alive and prevent other producers from taking the same slot.
+  std::mutex write_mutex_;
   eprosima::fastrtps::rtps::RTPSWriter* writer_ = nullptr;
   std::unique_ptr<eprosima::fastrtps::rtps::WriterHistory> history_;
   size_t keep_last_depth_ = 0;
+  bool reliable_ = false;
 };
 
 }  // namespace transport

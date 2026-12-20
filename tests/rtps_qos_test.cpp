@@ -65,8 +65,13 @@ bool CheckProfile(const config::QosProfile& profile) {
         CHECK(history->memoryPolicy == PREALLOCATED_WITH_REALLOC_MEMORY_MODE);
         CHECK(history->payloadMaxSize == (profile.msg_size ? profile.msg_size : 255u));
         CHECK(history->initialReservedCaches == 1);
-        CHECK(history->maximumReservedCaches == 0);
     }
+    const bool bounded = writer.Tatt.historyQos.kind == KEEP_LAST_HISTORY_QOS;
+    const bool release_on_ack = writer.watt.endpoint.reliabilityKind == RELIABLE &&
+                                writer.watt.endpoint.durabilityKind == VOLATILE;
+    CHECK(writer.hatt.maximumReservedCaches ==
+          (bounded && release_on_ack ? writer.Tatt.historyQos.depth : 0));
+    CHECK(reader.hatt.maximumReservedCaches == 0);
     return true;
 }
 
@@ -100,7 +105,21 @@ bool CheckProfiles() {
 bool CheckHeartbeat() {
     config::QosProfile profile;
     RtpsWriterAttributes writer;
+    RtpsReaderAttributes reader;
     const auto original = writer.watt.times.heartbeatPeriod;
+    const auto original_response = reader.ratt.times.heartbeatResponseDelay;
+    for (uint32_t mps : {0u, 3u, 1000u}) {
+        profile.mps = mps;
+        CHECK(AttributesFiller::FillInWriterAttr(kTopic, profile, &writer));
+        CHECK(AttributesFiller::FillInReaderAttr(kTopic, profile, &reader));
+        CHECK(writer.watt.times.heartbeatPeriod == Duration_t(0, 10000000));
+        CHECK(reader.ratt.times.heartbeatResponseDelay == Duration_t(0, 1000000));
+    }
+
+    // KEEP_ALL does not wait for a free slot. Retain its rate-based heartbeat.
+    profile.history = config::HISTORY_KEEP_ALL;
+    CHECK(AttributesFiller::FillInReaderAttr(kTopic, profile, &reader));
+    CHECK(reader.ratt.times.heartbeatResponseDelay == original_response);
     const struct {
         uint32_t mps;
         uint64_t expected_ns;
@@ -119,10 +138,13 @@ bool CheckHeartbeat() {
     profile.mps = 0;
     CHECK(AttributesFiller::FillInWriterAttr(kTopic, profile, &writer));
     CHECK(writer.watt.times.heartbeatPeriod == original);
+    profile.history = config::HISTORY_KEEP_LAST;
     profile.reliability = config::RELIABILITY_BEST_EFFORT;
     profile.mps = 512;
     CHECK(AttributesFiller::FillInWriterAttr(kTopic, profile, &writer));
     CHECK(writer.watt.times.heartbeatPeriod == original);
+    CHECK(AttributesFiller::FillInReaderAttr(kTopic, profile, &reader));
+    CHECK(reader.ratt.times.heartbeatResponseDelay == original_response);
     return true;
 }
 

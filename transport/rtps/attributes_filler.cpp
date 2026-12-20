@@ -87,8 +87,8 @@ bool FillCommon(const std::string& channel_name, const config::QosProfile& qos,
     limits.max_samples_per_instance = limits.max_samples;
     limits.allocated_samples = 1;
 
-    // The RTPS history cache is a separate pool. The sender manages retention
-    // according to historyQos and requests each sample's actual serialized size.
+    // Start with a growable cache. A reliable volatile writer sets its limit
+    // below, once the effective history and endpoint policies are known.
     history.memoryPolicy = PREALLOCATED_WITH_REALLOC_MEMORY_MODE;
     history.payloadMaxSize = qos.msg_size == 0 ? 255u : qos.msg_size;
     history.initialReservedCaches = 1;
@@ -110,8 +110,18 @@ bool AttributesFiller::FillInWriterAttr(const std::string& channel_name,
         return false;
     }
     if (attr.watt.endpoint.reliabilityKind == RELIABLE &&
-        qos.mps != QosProfileConf::QOS_MPS_SYSTEM_DEFAULT) {
-        // Preserve the 256-message heartbeat interval and existing rate bounds.
+        attr.Tatt.historyQos.kind == KEEP_LAST_HISTORY_QOS) {
+        // A full reliable window must make progress even if no more data is
+        // sent. The usual 256-message heartbeat can take several seconds.
+        attr.watt.times.heartbeatPeriod = {0, 10 * 1000 * 1000};
+        if (attr.watt.endpoint.durabilityKind == VOLATILE) {
+            // A full history triggers a piggyback heartbeat even for small
+            // samples. The ACK listener frees the slot. Transient writers
+            // retain ACKed data and need space to insert before trimming.
+            attr.hatt.maximumReservedCaches = attr.Tatt.historyQos.depth;
+        }
+    } else if (attr.watt.endpoint.reliabilityKind == RELIABLE &&
+               qos.mps != QosProfileConf::QOS_MPS_SYSTEM_DEFAULT) {
         // Duration_t uses nanoseconds, not RTPS fractional seconds.
         const uint32_t rate = std::min(1024u, std::max(64u, qos.mps));
         const uint64_t period_ns = 256ULL * 1000000000ULL / rate;
@@ -130,6 +140,11 @@ bool AttributesFiller::FillInReaderAttr(const std::string& channel_name,
     if (!reader_attr || !FillCommon(channel_name, qos, attr.Tatt, attr.hatt,
                                     attr.ratt.endpoint, attr.Rqos)) {
         return false;
+    }
+    if (attr.ratt.endpoint.reliabilityKind == RELIABLE &&
+        attr.Tatt.historyQos.kind == KEEP_LAST_HISTORY_QOS) {
+        // Avoid adding the default 5 ms response delay to every small window.
+        attr.ratt.times.heartbeatResponseDelay = {0, 1000 * 1000};
     }
     *reader_attr = std::move(attr);
     return true;

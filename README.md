@@ -95,7 +95,7 @@ mean_period_ms=20.0287 mean_latency_us=169.804 last_latency_us=161.418
 priorities=4,8,12
 ```
 
-先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 23 项 CTest 用例。
+先检查四个阶段是否各处理了 50 帧、停车次数是否为 10，再看实测周期与延迟。时间统计随机器和系统负载变化。默认构建开启测试和基准，检测到 Python 3 时共注册 25 项 CTest 用例。
 
 ## 避障仿真
 
@@ -227,7 +227,7 @@ struct RangeSample : public hnu::cmw::serialize::Serializable {
 
 | 配置项 | 作用 | 调整时要注意什么 |
 | --- | --- | --- |
-| `reliability` | `RELIABLE` 使用可靠传输机制，`BEST_EFFORT` 允许尽力交付 | 即使采用可靠传输，有限的历史缓存和应用队列仍可能淘汰旧消息 |
+| `reliability` | `RELIABLE` 使用可靠传输机制，`BEST_EFFORT` 允许尽力交付 | 可靠写端的历史窗口满时会等待确认，业务回调仍可能因待处理队列已满而跳帧 |
 | `durability` | `VOLATILE` 不为晚加入者回放历史。`TRANSIENT_LOCAL` 可在写端存活期间回放保留的样本 | `VOLATILE` 写端可在所有读端确认后释放样本。回放历史状态时，应检查数据是否仍然有效 |
 | `history` 与 `depth` | `KEEP_LAST` 按深度保留最近的样本，`KEEP_ALL` 不按深度淘汰样本 | 高频、大载荷话题应估算内存占用。订阅者的本地 `Blocker` 也使用 `depth` 初始化历史容量 |
 | `pending_queue_size` | 控制订阅协程尚未处理的消息队列 | 默认值为 1。处理较慢时可能跳过旧帧，增大队列也会增加排队延迟 |
@@ -264,12 +264,12 @@ ctest --test-dir build -R 'rtps|topology' --repeat until-fail:10 --output-on-fai
 | 测试范围 | 主要检查内容 |
 | --- | --- |
 | 序列化与协程 | 数据往返、异常输入、协程主动让出和停止后的状态检查 |
-| SHM 和 RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。RTPS 还测试序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 消息 |
+| SHM 和 RTPS | 跨进程传输、包含零字节的载荷、超时和提前退出。RTPS 还测试序列化后为 254 / 255 / 256 字节的边界样本，可靠模式另测 1 MiB 和 4 MiB 混合突发、接收阻塞、发送超时与恢复 |
 | 拓扑与 QoS | 新旧发现消息格式、跨进程加入与离开、可靠性和持久性映射、晚加入者历史回放 |
 | 节点与仿真 | 同一话题的双订阅者交付、退出后的拓扑变化、完整避障流程和协程优先级 |
 | 基准程序 | 统计逻辑、参数校验、同进程与跨进程收发、回环地址上独立启动收发两端 |
 
-`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 17 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
+`BUILD_TESTING` 和 `CMW_BUILD_BENCHMARKS` 默认开启。设置 `-DCMW_BUILD_BENCHMARKS=OFF` 后仍可运行 19 项核心测试。可选的 `-DCMW_BUILD_ROS2_BENCHMARK=ON` 需要同时开启基准构建，并安装支持 C++17 的编译器、`rclcpp`、`std_msgs` 和 `rmw_fastrtps_cpp`。
 
 ### 测量传输性能
 
@@ -287,25 +287,31 @@ python3 benchmark/run_transport_matrix.py --output build/transport.csv
 
 **先检查交付情况，再比较延迟。** CSV 的 `run_status` 表示程序是否执行成功，`delivery_status` 表示消息是否完整交付。`expected` 为发送数乘以消费者数，`received` 按消费者和序号去重。还应检查 `lost`、`duplicates` 和 `out_of_order`。延迟分位数只统计有效交付的样本。单次运行加上 `--strict`，遇到丢失、重复或乱序会返回非零状态。
 
-### 大消息复测示例
+### 大消息传输与背压
 
-下面是一组同机跨进程的 RTPS 对照实验。环境为 Ubuntu 24.04、AArch64、Fast DDS 2.14.6、Release 构建。每组以 100 Hz 为目标频率发送 20 条消息，使用一个消费者，发送完成后最多再等 1 秒。先运行上面的快速矩阵，再用下方命令单独复测。表中列出各次实验的有效交付数与预期交付数。
+一条 4 MiB 消息会被拆成许多 RTPS 分片。接收端如果缺少分片，就需要从发送端补齐。旧版在写入第 3 条消息时会直接移除深度为 2 的窗口中最早的一条，即使接收端还没有确认它。发送端失去了重传所需的数据，延长接收等待时间也无法恢复这条消息。
 
-| 业务载荷 | 快速矩阵，深度 2 | 单独复测，深度 2 | 单独复测，深度 32 |
+当前的 `RELIABLE + KEEP_LAST` 写端在窗口满时先等待最早一条消息的 RTPS 确认。**等待空位的预算为 1 秒**。如果超时，旧消息保留，新消息没有入队，`Transmit()` 或 `Publish()` 返回 `false`。持续过载时实际发送速率可能下降。调用方应检查返回值，并根据消息是否仍然有效决定后续处理。这个预算不包含锁竞争、序列化和同步发送时间。
+
+下表来自 Ubuntu 24.04、AArch64、Fast DDS 2.14.6 的 Release 构建。收发端位于同机不同进程，目标频率为 100 Hz，历史深度为默认值 2，单个消费者，发送结束后最多等待 1 秒。短测每种载荷独立运行 3 次，每次 20 条，表中合并统计有效交付数。修复前的版本为 `14e77ea`。
+
+| 业务载荷 | 修复前短测 | 修复后短测 | 修复后连续发送 |
 | --- | --- | --- | --- |
-| 1 MiB | 8 / 20 | 3 / 20 | 20 / 20 |
-| 4 MiB | 2 / 20 | 3 / 20 | 20 / 20 |
+| 1 MiB | 38 / 60 | 60 / 60 | 1,000 / 1,000 |
+| 4 MiB | 10 / 60 | 60 / 60 | 1,000 / 1,000 |
 
 ```bash
+export CMW_PATH="$PWD"
 for size in 1048576 4194304; do
-  for depth in 2 32; do
+  for count in 20 20 20 1000; do
     ./build/cmw_benchmark_transport rtps --mode process \
-      --size "$size" --count 20 --rate 100 --depth "$depth"
+      --size "$size" --count "$count" --rate 100 --depth 2 --strict
   done
 done
+ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' --output-on-failure
 ```
 
-这一轮增大历史深度后收齐了消息，代价是需要给历史数据预留更多内存。短测结果会随负载变化，单次对照无法确定全部漏收原因，也不能保证其他机器或持续负载下的交付率。更多参数、慢消费者实验、跨机时钟要求和 ROS 2 对照步骤见[通信基准指南](doc/transport_benchmark.md)。
+这些数据只代表本机测试条件。RTPS 确认覆盖已匹配读端的传输状态，无法证明订阅协程已经执行，也无法保证晚加入的订阅者收到所有历史数据。原理、调优代价、慢消费者实验、跨机时钟要求和 ROS 2 对照步骤见[通信基准指南](doc/transport_benchmark.md)。
 
 ## 常见问题
 

@@ -77,7 +77,38 @@ python3 benchmark/run_transport_matrix.py --repeat 3 --output build/restarts.csv
 
 `--repeat` 覆盖每轮完整退出后重新启动。进程运行中异常退出和超时由 CTest 的 `transport_*_early_exit` 与 `transport_*_timeout` 单独验证。
 
-持续高负载可能使 SHM 数据块回绕复用，或让 DDS 的有限历史窗口淘汰尚未送达的样本。观察 `lost`、`duplicates` 和实际吞吐，并用相同数据量改变发送频率、处理延迟或历史深度进行复测。程序报告的是应用端观测结果，单凭这些计数无法定位底层丢失原因。
+## 可靠 RTPS 的大消息与慢消费者
+
+同机跨进程传输大消息时，区分三种情况有助于定位问题。
+
+| 现象 | 发生的位置 | 验证方法 |
+| --- | --- | --- |
+| 携带 RTPS 分片的 UDP 数据报到达时接收缓冲区溢出 | 操作系统的套接字接收队列 | 测试前后对比 `/proc/net/snmp` 的 UDP `RcvbufErrors`。这是网络命名空间的累计计数，其他流量也会影响结果 |
+| 写端等待读端补齐样本并确认 | Fast DDS 的可靠传输历史 | 固定消息大小，调整 `--depth`，同时观察发送耗时、实际吞吐和交付数。缺少空位时发送可能等待，超时则报告发送失败 |
+| 读端收齐消息后业务处理仍然跳帧 | 订阅者的待处理队列与协程回调 | 在业务消息中记录帧号并测量回调耗时。直接使用 `Transport` 的基准不包含 `Node` 的待处理队列 |
+
+### 默认深度为 2 时如何处理第 3 条消息
+
+1. RTPS 参与者向系统申请 4 MiB 的套接字接收缓冲区，减少一批分片集中到达时的溢出。实际容量受操作系统限制。这个设置不会调整主机全局参数，也不会限制单条业务消息的长度。
+2. `RELIABLE + KEEP_LAST` 的历史窗口已满时，写端取出最旧样本的序号并等待确认。Fast DDS 等待期间释放历史锁，接收确认的线程可以继续工作。1 秒内未能确认时，新写入返回失败，原样本仍可用于重传。应用层应检查返回值。
+3. `VOLATILE` 写端的历史容量与深度一致，窗口满时 Fast DDS 可以随数据发送心跳。可靠的 `KEEP_LAST` 写端使用 10 ms 周期心跳，读端的心跳响应延迟设为 1 ms。这样即使发送方正在等待空位，双方也能继续交换确认信息。更及时的反馈会增加控制报文和唤醒次数。
+4. `TRANSIENT_LOCAL` 需要为晚加入者保留最近的历史，先成功写入新样本再清理超出深度的旧样本。`KEEP_ALL` 没有上述深度限制，可靠写端继续沿用原有的心跳周期计算方式。`BEST_EFFORT` 没有新增确认等待。
+
+### 怎样复测
+
+```bash
+export CMW_PATH="$PWD"
+ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' \
+  --repeat until-fail:10 --output-on-failure
+./build/cmw_benchmark_transport rtps --mode process --size 4194304 \
+  --count 1000 --rate 100 --depth 2 --strict
+./build/cmw_benchmark_transport rtps --mode process --size 4194304 \
+  --count 25 --rate 100 --consumers 2 --slow-us 20000 --depth 2 --strict
+```
+
+`transport_rtps_large_burst` 在探测完成后连续发送 20 条交替为 1 MiB 和 4 MiB 的消息。发送端发完整个批次后才读取应用层回执，接收端按序号逐字节比对载荷。`transport_rtps_backpressure` 使用深度 1，故意暂停第一个接收回调，验证写入超时、解除阻塞后的顺序和恢复能力。
+
+最后一条命令让首个消费者每次处理额外耗时 20 ms，而目标发布间隔为 10 ms。两名消费者共应收到 50 次有效投递。即使全部交付，实际发送频率也可能低于目标值。评估时请同时查看 `received`、`lost`、`tx_window_ns` 和 `throughput_msg_per_s`。SHM 使用独立的共享内存块和通知机制，持续过载时仍可能发生块复用。
 
 ## 两台机器上的 RTPS
 
