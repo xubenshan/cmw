@@ -21,9 +21,39 @@ void Send(uint64_t channel, const T& value) {
 #define CHECK(expr) do { if (!(expr)) { \
     std::cerr << __LINE__ << ": " << #expr << " failed\n"; return 1; \
 } } while (false)
+
+template <typename... Inputs>
+int CheckCancelledFusion(uint64_t first_channel) {
+    std::vector<std::weak_ptr<int>> samples;
+    {
+        std::vector<data::VisitorConfig> channels;
+        for (size_t i = 0; i < sizeof...(Inputs); ++i) channels.emplace_back(first_channel + i, 4);
+        auto visitor = std::make_shared<data::DataVisitor<Inputs...>>(channels);
+        auto factory = croutine::CreateRoutineFactory([&](const auto&... msgs) {
+            samples = {msgs...};
+            croutine::CRoutine::Yield();
+        }, visitor);
+        croutine::CRoutine routine(factory.create_routine());
+        visitor->RegisterNotifyCallback([&] { routine.Wake(); });
+        CHECK(routine.Resume() == RoutineState::DATA_WAIT);
+        // AllLatest triggers on the first channel, so publish it last.
+        for (size_t i = channels.size(); i > 0; --i) Send(channels[i - 1].channel_id, 1);
+        CHECK(routine.Resume() == RoutineState::READY);
+        CHECK(samples.size() == channels.size());
+        routine.Stop();
+    }
+    // The visitor's history and the suspended callback have both been destroyed.
+    for (const auto& sample : samples) CHECK(sample.expired());
+    return 0;
+}
 }  // namespace
 
 int main() {
+    int failures = CheckCancelledFusion<int, int>(10);
+    failures += CheckCancelledFusion<int, int, int>(20);
+    failures += CheckCancelledFusion<int, int, int, int>(30);
+    CHECK(failures == 0);
+
     using Visitor = data::DataVisitor<int, std::string, double, uint64_t>;
     const std::vector<data::VisitorConfig> channels{{1, 4}, {2, 4}, {3, 4}, {4, 4}};
     auto visitor = std::make_shared<Visitor>(channels);

@@ -68,15 +68,15 @@ RoutineFactory CreateRoutineFactory(
     return CreateSingleRoutineFactory<M0>(std::forward<F>(f), dv);
 }
 
+// Each fusion task owns its input references in the closure. Cancelling a
+// suspended callback destroys the closure without unwinding the coroutine stack.
 template <typename M0, typename M1, typename F>
 RoutineFactory CreateRoutineFactory(
     F&& f, const std::shared_ptr<data::DataVisitor<M0, M1>>& dv) {
   RoutineFactory factory;
   factory.SetDataVisitor(dv);
   factory.create_routine = [=]() {
-    return [=]() {
-      std::shared_ptr<M0> msg0;
-      std::shared_ptr<M1> msg1;
+    return [=, msg0 = std::shared_ptr<M0>{}, msg1 = std::shared_ptr<M1>{}]() mutable {
       for (;;) {
         CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
         if (dv->TryFetch(msg0, msg1)) {
@@ -101,26 +101,24 @@ RoutineFactory CreateRoutineFactory(
     RoutineFactory factory;
     factory.SetDataVisitor(dv);
     factory.create_routine = [=]() {
-        return [=]() {
-        std::shared_ptr<M0> msg0;
-        std::shared_ptr<M1> msg1;
-        std::shared_ptr<M2> msg2;
-        for (;;) {
-            CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
-            if (dv->TryFetch(msg0, msg1, msg2)) {
-                CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
-                f(msg0, msg1, msg2);
-                msg0.reset();
-                msg1.reset();
-                msg2.reset();
-                CRoutine::Yield(RoutineState::READY);
-            } else {
-                CRoutine::Yield();
+        return [=, msg0 = std::shared_ptr<M0>{}, msg1 = std::shared_ptr<M1>{},
+                   msg2 = std::shared_ptr<M2>{}]() mutable {
+            for (;;) {
+                CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
+                if (dv->TryFetch(msg0, msg1, msg2)) {
+                    CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
+                    f(msg0, msg1, msg2);
+                    msg0.reset();
+                    msg1.reset();
+                    msg2.reset();
+                    CRoutine::Yield(RoutineState::READY);
+                } else {
+                    CRoutine::Yield();
                 }
             }
         };
     };
-    return factory;    
+    return factory;
 }
 
 template <typename M0, typename M1, typename M2, typename M3, typename F>
@@ -129,25 +127,22 @@ RoutineFactory CreateRoutineFactory(
     RoutineFactory factory;
     factory.SetDataVisitor(dv);
     factory.create_routine = [=]() {
-        return [=]() {
-        std::shared_ptr<M0> msg0;
-        std::shared_ptr<M1> msg1;
-        std::shared_ptr<M2> msg2;
-        std::shared_ptr<M3> msg3;
-        for (;;) {
-            CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
-            if (dv->TryFetch(msg0, msg1, msg2, msg3)) {
-            CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
-            f(msg0, msg1, msg2, msg3);
-            msg0.reset();
-            msg1.reset();
-            msg2.reset();
-            msg3.reset();
-            CRoutine::Yield(RoutineState::READY);
-            } else {
-            CRoutine::Yield();
+        return [=, msg0 = std::shared_ptr<M0>{}, msg1 = std::shared_ptr<M1>{},
+                   msg2 = std::shared_ptr<M2>{}, msg3 = std::shared_ptr<M3>{}]() mutable {
+            for (;;) {
+                CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
+                if (dv->TryFetch(msg0, msg1, msg2, msg3)) {
+                    CRoutine::GetCurrentRoutine()->set_state(RoutineState::READY);
+                    f(msg0, msg1, msg2, msg3);
+                    msg0.reset();
+                    msg1.reset();
+                    msg2.reset();
+                    msg3.reset();
+                    CRoutine::Yield(RoutineState::READY);
+                } else {
+                    CRoutine::Yield();
+                }
             }
-        }
         };
     };
     return factory;

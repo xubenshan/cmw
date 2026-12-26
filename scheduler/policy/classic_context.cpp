@@ -1,12 +1,33 @@
 #include <cmw/scheduler/policy/classic_context.h>
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace hnu {
 namespace cmw {
 namespace scheduler {
 
 using croutine::RoutineState;
+
+namespace {
+// Removal can cross worker groups. Each blocked coroutine has one outgoing
+// edge. Its worker and the remover's shared_ptr keep both endpoints alive.
+std::mutex removal_mutex;
+std::unordered_map<const CRoutine*, const CRoutine*> waiting_for;
+
+bool BeginRemovalWait(const CRoutine* caller, const CRoutine* target) {
+    std::lock_guard<std::mutex> lock(removal_mutex);
+    for (auto* next = target; next != caller; ) {
+        auto it = waiting_for.find(next);
+        if (it == waiting_for.end()) {
+            waiting_for.emplace(caller, target);
+            return true;
+        }
+        next = it->second;
+    }
+    return false;
+}
+}  // namespace
 
 bool ClassicContext::Idle() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -143,8 +164,14 @@ bool ClassicContext::RemoveCRoutine(const Routine& cr) {
     cr->Stop();
     if (it->second == Phase::RUNNING || it->second == Phase::REMOVING) {
         it->second = Phase::REMOVING;
-        if (CRoutine::GetCurrentRoutine() != cr.get()) {
-            retired_.wait(lock, [&] { return !phases_.count(cr.get()); });
+        // A self-removal or the last edge of a cycle must return so the
+        // caller can yield. OnYield still retires the stopped target.
+        const auto* caller = CRoutine::GetCurrentRoutine();
+        if (caller && !BeginRemovalWait(caller, cr.get())) return first;
+        retired_.wait(lock, [&] { return !phases_.count(cr.get()); });
+        if (caller) {
+            std::lock_guard<std::mutex> guard(removal_mutex);
+            waiting_for.erase(caller);
         }
         return first;
     }

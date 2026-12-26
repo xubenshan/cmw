@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <unistd.h>
 
@@ -271,10 +272,61 @@ bool TimersAndRemoval(Scheduler* sched) {
     return true;
 }
 
+bool RemovalCycle(Scheduler* sched, const std::vector<std::string>& names) {
+    struct State {
+        std::atomic<size_t> entered{0}, removed{0};
+        std::atomic<bool> resumed{false};
+    };
+    auto state = std::make_shared<State>();
+    const auto count = names.size();
+    std::vector<std::weak_ptr<CRoutine>> tasks;
+    for (size_t i = 0; i < count; ++i) {
+        const auto next = names[(i + 1) % count];
+        auto task = MakeRoutine(names[i], [sched, state, count, next] {
+            ++state->entered;
+            if (!Wait([&] { return state->entered == count; })) return;
+            if (sched->RemoveTask(next)) ++state->removed;
+            CRoutine::Yield(RoutineState::READY);
+            state->resumed = true;
+        });
+        tasks.emplace_back(task);
+        CHECK(sched->DispatchTask(task));
+    }
+    CHECK(Wait([&] { return state->removed == count; }));
+    for (const auto& task : tasks) CHECK(Wait([&] { return task.expired(); }));
+    CHECK(!state->resumed);
+    return true;
+}
+
+bool OneWayRemoval(Scheduler* sched) {
+    // A non-cyclic caller must still wait until the target stops using its data.
+    auto gate = std::make_shared<std::atomic<bool>>(false);
+    auto returned = std::make_shared<std::atomic<bool>>(false);
+    auto target = MakeRoutine("peer_a", [gate] {
+        *gate = true;
+        Wait([&] { return !gate->load(); });
+    });
+    CHECK(sched->DispatchTask(target));
+    CHECK(Wait([&] { return gate->load(); }));
+    CHECK(sched->CreateTask([sched, returned] {
+        *returned = sched->RemoveTask("peer_a");
+    }, "peer_b"));
+    CHECK(Wait([&] { return target->stopped(); }));
+    CHECK(!Wait([&] { return returned->load(); }, 10ms));
+    *gate = false;
+    CHECK(Wait([&] { return returned->load(); }));
+    CHECK(sched->RemoveTask("peer_b"));
+    return true;
+}
+
 bool GroupsAndPriorities(Scheduler* sched) {
     // The first group has one worker. The second inherits the two-worker
     // fallback and must make progress while that first worker is blocked.
     CHECK(sched->TaskPoolSize() == 1);
+    // Reuse the same names after each round, including across worker groups.
+    CHECK(OneWayRemoval(sched));
+    CHECK(RemovalCycle(sched, {"peer_a", "peer_b"}));
+    CHECK(RemovalCycle(sched, {"first", "peer_a", "peer_b"}));
     struct State {
         std::atomic<bool> busy{false}, release{false}, timeout{false};
         std::atomic<int> peers{0}, order{0};
