@@ -1,12 +1,8 @@
 // Same-host, two-process measurement through the public Node API. The socket
 // carries only setup barriers, warm-up acknowledgements and aggregate counters.
 #include "cmw_sample.h"
-#include "transport_control.h"
-#include "transport_resources.h"
+#include "node_process.h"
 #include "transport_stats.h"
-
-#include <signal.h>
-#include <sys/wait.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -371,45 +367,6 @@ bool Receive(const Settings& s, Control& peer) {
     return valid && (!s.strict || complete);
 }
 
-bool RunPeer(int fd, const Settings& s, bool sender) {
-    Control peer(fd);
-    if (!Init(sender ? "node_bench_tx" : "node_bench_rx")) return false;
-    logger::Logger::Instance()->level(logger::Logger::LOG_ERROR);
-    bool ok = false;
-    try {
-        ok = sender ? Send(s, peer) : Receive(s, peer);
-    } catch (const std::exception& e) {
-        std::cerr << (sender ? "sender: " : "receiver: ") << e.what() << '\n';
-    }
-    peer.Close();
-    Clear();
-    return ok;
-}
-
-bool Run(const Settings& s) {
-    int fd[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0)
-        throw std::system_error(errno, std::generic_category(), "socketpair");
-    const pid_t child = fork();  // before all CMW initialization and threads
-    if (child < 0) throw std::system_error(errno, std::generic_category(), "fork");
-    if (!child) {
-        close(fd[0]);
-        _exit(RunPeer(fd[1], s, true) ? 0 : 1);
-    }
-    close(fd[1]);
-    const bool ok = RunPeer(fd[0], s, false);
-    const auto end = Clock::now() + 5s;
-    while (Clock::now() < end) {
-        int status = 0;
-        const auto result = waitpid(child, &status, WNOHANG);
-        if (result == child) return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        if (result < 0 && errno != EINTR) return false;
-        std::this_thread::sleep_for(5ms);
-    }
-    kill(child, SIGKILL);
-    while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
-    return false;
-}
 }  // namespace
 }  // namespace cmw_bench
 
@@ -422,7 +379,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        return cmw_bench::Run(cmw_bench::Parse(argc, argv)) ? 0 : 1;
+        return cmw_bench::RunNodeProcesses(cmw_bench::Parse(argc, argv), cmw_bench::Send,
+                                           cmw_bench::Receive) ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n' << usage << '\n';
         return 2;

@@ -409,7 +409,7 @@ std::cout << "received=" << stats.received << " dequeued=" << stats.dequeued
 - 等待超时记入 `dropped_timeout`，等待队列已满或无法启动计时线程时拒收当前帧，记入 `dropped_overload`。只影响这个订阅。配置 `block_timeout_ms = 0` 可取消超时，等待容量仍然生效。需要严格同步背压时可设置 `fanout_wait_capacity = 0`，存在循环依赖的回调应避免无限等待。
 - 统计满足 `received = dequeued + pending + waiting + Dropped()`。`pending` 和 `high_watermark` 只计待处理队列，`waiting` 另计等待中的帧。退订时仍在两个队列中的消息记入 `dropped_shutdown`。
 
-零拷贝订阅通过 `CreateZeroCopySubscriber(options, callback)` 创建。等待中的借用仍会占用共享块，耗尽共享块会限制发布端。隔离入队等待也需要有可用的调度线程执行快回调。可参考[同话题多订阅测试](tests/node_fanout_test.cpp)和[此前单订阅性能对比](doc/node_queue.md)。
+零拷贝订阅通过 `CreateZeroCopySubscriber(options, callback)` 创建。等待中的借用仍会占用共享块，耗尽共享块会限制发布端。隔离入队等待也需要有可用的调度线程执行快回调。可参考[同话题多订阅测试](tests/node_fanout_test.cpp)和[慢消费者隔离实验](doc/node_fanout.md)。
 
 ### 协程如何调度
 
@@ -492,7 +492,22 @@ void RunAsyncExample() {
 
 ## 测试与性能评估
 
-AArch64 本机和 [x86-64 GitHub Actions](https://github.com/xubenshan/cmw/actions/runs/50651915403) 的 Release 构建均通过全部 68 项测试。
+本机 AArch64 Release 构建通过全部 71 项测试，包含新增的 3 项慢消费者基准测试。此前 [v0.1.1 的 x86-64 GitHub Actions](https://github.com/xubenshan/cmw/actions/runs/50651915403) 通过当时的 68 项测试。
+
+### 同话题慢消费者隔离
+
+同一进程中的控制节点和录像节点订阅另一个进程发布的零拷贝图像，帧大小为 4 MiB，频率为 30 Hz。录像回调每 10 帧停顿 120 ms，控制回调只需要最新帧。两组仅改变录像订阅的 `fanout_wait_capacity`。
+
+| 录像订阅等待容量 | 控制收到 / 发送 | 控制按期率 | 控制回调入口 P99 | 录像收到 / 发送 |
+| --- | ---: | ---: | ---: | ---: |
+| 0，同步等待 | 593 / 600 | 90% | 56.038 ms | 600 / 600 |
+| 8，独立等待队列 | 600 / 600 | **100%** | **1.092 ms** | 600 / 600 |
+
+P99 从填完图像到进入控制回调，取五轮中位数。按期率以全部计划帧为分母，要求控制回调最晚在下一帧计划发送时刻进入。等待队列有容量和超时限制，慢端停顿更久时仍可能丢帧。详见[三组停顿时间对照及原始数据](doc/node_fanout.md)。
+
+```bash
+python3 benchmark/compare_node_fanout.py --repeat 5 -o build/fanout.csv
+```
 
 ### v0.1.1 完整 Node 链路复测
 
@@ -515,6 +530,7 @@ AArch64 本机和 [x86-64 GitHub Actions](https://github.com/xubenshan/cmw/actio
 | 并发与通信问题修复后，延迟有何变化？ | 6 项专项回归、Release 全量测试、1 KiB 和 4 MiB 跨进程对照 | [稳定性回归与性能复测](doc/stability_regression.md#v010-历史对照) |
 | 三种通信方式经过完整 Node 后，哪种更适合图像或控制消息？ | 跨进程发布、传输、订阅排队、协程调度和回调校验 | [三种模式对照](doc/node_benchmark.md) · [复测命令](#测量-node-端到端性能) |
 | 队列满了会丢哪一帧？ | 四种溢出策略、回调序号与队列计数 | [队列实验](doc/node_queue.md) · [策略配置](#选择队列溢出策略) |
+| 录像停顿会不会拖慢同话题的控制回调？ | 双进程 Node 一发两订，比较快端按期率、入口 P99 和慢端超时 | [慢消费者隔离实验](doc/node_fanout.md) · [复测命令](doc/node_fanout.md#如何复测) |
 | 工作线程数量如何影响 CPU 占用和延迟？ | 空闲、定时唤醒与两种消息负载 | [Classic 对照](doc/classic_scheduler.md) · [复测命令](#测量-classic-调度开销) |
 | 去掉 Node 队列与协程调度后，传输本身耗时多少？ | 从底层发送到接收回调，包含 SHM 混合负载和大消息测试 | [传输实验](doc/transport_benchmark.md) · [复测命令](#测量传输性能) |
 
@@ -639,7 +655,7 @@ ctest --test-dir build -R 'transport_rtps_(large_burst|backpressure)' --output-o
 | 消息怎样编码和解码 | [DataStream](serialize/data_stream.h) · [Serializable](serialize/serializable.h) | [序列化测试](tests/data_stream_test.cpp) · [设计说明](doc/serialize.md) |
 | RTPS 如何保留待确认的分片数据 | [Transport](transport/transport.h) · [可靠写端](transport/rtps/serialized_writer.cpp) · [接收分发](transport/dispatcher/rtps_dispatcher.cpp) | [RTPS 行为测试](tests/rtps_behavior_test.cpp) · [大消息与背压](#大消息传输与背压) |
 | SHM 何时能复用数据块 | [共享队列](transport/shm/shm_queue.cpp) · [借用与归还](transport/shm/zero_copy.cpp) · [通道分发](transport/dispatcher/shm_dispatcher.cpp) | [跨进程零拷贝测试](tests/shm_zero_copy_process_test.cpp) · [借用接口](doc/shm_zero_copy.md) |
-| 如何隔离快慢订阅者 | [接收端复用](node/subscriber_base.h) · [待处理队列](data/pending_queue.h) · [历史缓存](blocker/blocker.h) | [多订阅测试](tests/node_fanout_test.cpp) · [队列策略实验](doc/node_queue.md) |
+| 如何隔离快慢订阅者 | [接收端复用](node/subscriber_base.h) · [待处理队列](data/pending_queue.h) · [历史缓存](blocker/blocker.h) | [多订阅测试](tests/node_fanout_test.cpp) · [隔离基准](benchmark/node_fanout_benchmark.cpp) · [性能报告](doc/node_fanout.md) |
 | 如何从一个或多个输入取数 | [DataDispatcher](data/data_dispatcher.h) · [DataVisitor](data/data_visitor.h) · [AllLatest](data/all_latest.h) | [仿真中的单路取数](demo/robot_pipeline.cpp)。多路组合由首路触发，取其余输入的最新值 |
 | 谁负责选择和恢复协程 | [Classic](scheduler/policy/scheduler_classic.cpp) · [调度上下文](scheduler/policy/classic_context.cpp) · [CRoutine](croutine/croutine.cpp) · [CPU 绑定](scheduler/common/pin_thread.cpp) | [调度测试](tests/classic_scheduler_test.cpp) · [调度性能](doc/classic_scheduler.md) |
 | 异步任务如何排队和退出 | [Async 接口](task/task.h) · [TaskManager](task/task_manager.cpp) | [任务队列测试](tests/async_queue_test.cpp) |

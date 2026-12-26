@@ -290,6 +290,9 @@ if(CMW_BUILD_BENCHMARKS)
     add_executable(cmw_benchmark_node benchmark/node_benchmark.cpp)
     target_link_libraries(cmw_benchmark_node PRIVATE cmw)
 
+    add_executable(cmw_benchmark_node_fanout benchmark/node_fanout_benchmark.cpp)
+    target_link_libraries(cmw_benchmark_node_fanout PRIVATE cmw)
+
     add_executable(cmw_benchmark_transport benchmark/transport_benchmark.cpp)
     target_link_libraries(cmw_benchmark_transport PRIVATE cmw)
     if(CMW_BUILD_ROS2_BENCHMARK)
@@ -310,6 +313,14 @@ if(CMW_BUILD_BENCHMARKS)
         endif()
     endif()
     if(BUILD_TESTING)
+        foreach(capacity IN ITEMS 0 8)
+            add_test(NAME benchmark_node_fanout_${capacity}
+                COMMAND cmw_benchmark_node_fanout --fanout-wait-capacity ${capacity}
+                    --size 65536 --count 20 --warmup 4 --rate 100 --delay-ms 40)
+            set_tests_properties(benchmark_node_fanout_${capacity} PROPERTIES
+                ENVIRONMENT "CMW_PATH=${CMAKE_CURRENT_SOURCE_DIR};CMW_IP=127.0.0.1"
+                TIMEOUT 30 RUN_SERIAL TRUE LABELS "benchmark")
+        endforeach()
         add_test(NAME benchmark_shm_mixed COMMAND cmw_benchmark_shm_mixed
             --seconds 1 --delay-ms 25)
         set_tests_properties(benchmark_shm_mixed PROPERTIES
@@ -337,6 +348,11 @@ if(CMW_BUILD_BENCHMARKS)
         set_tests_properties(benchmark_invalid_args PROPERTIES WILL_FAIL TRUE TIMEOUT 5)
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            add_test(NAME benchmark_node_fanout_csv COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark_fanout_test.py"
+                $<TARGET_FILE:cmw_benchmark_node_fanout>)
+            set_tests_properties(benchmark_node_fanout_csv PROPERTIES
+                TIMEOUT 45 RUN_SERIAL TRUE LABELS "benchmark")
             add_test(NAME benchmark_split_roles COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark_split_test.py"
                 $<TARGET_FILE:cmw_benchmark_transport>)
